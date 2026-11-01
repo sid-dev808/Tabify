@@ -68,6 +68,22 @@ Watch for:
 - Can they add a crescendo without help? (Select a note, press Crescendo, tap
   the end note.)
 
+### 3c. Fingering and playback (2 min) — guitarists only
+Open the TAB view in Edit.
+
+Watch for:
+- Would they play the notes where the TAB puts them? If not, can they find
+  **Where to play it** and pick their own string?
+- Do they understand the green "could be played on an open string" offer?
+- Ask: does **Hear it** sound like their instrument?
+- Can they add a missing note (**+ Add notes**, then click the staff)?
+
+### 3d. Recording setup (1 min)
+Before they record, watch for:
+- Do they pick their best microphone if they have more than one?
+- Does the level meter stay green? Do they react to "too quiet" or "clipping"?
+- After transcribing, did Review say anything about the recording, and did it make sense to them?
+
 ### 4. Getting it out (3 min)
 Ask them to save it and get a copy they could send to a friend.
 

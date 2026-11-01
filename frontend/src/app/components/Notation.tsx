@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import {
-  BEATS_PER_MEASURE, CONTENT_X0, CONTENT_X1, MEASURES_PER_SYSTEM, MEASURE_W, STANDARD_TUNING,
+  BEATS_PER_MEASURE, CONTENT_X0, CONTENT_X1, FIRST_STAFF_Y, FIRST_TAB_Y, MEASURES_PER_SYSTEM, MEASURE_W,
+  STAFF_SPACING, STANDARD_TUNING, TAB_SPACING,
   assignFrets, hairpinSegments, isSharp, isUnsure, legatoSource, measureX, staffTop, tabTop,
   type Glyph, type LaidOutEvent, type Score,
 } from "../lib/score";
@@ -88,6 +89,37 @@ export interface ScoreProps {
   showConfidence?: boolean;
   selectedHairpin?: number | null;
   onHairpin?: (id: number) => void;
+  /** Editor "add note" mode: clicks anywhere on the page report where they landed. */
+  addMode?: boolean;
+  onAddAt?: (spot: { sys: number; x: number; yFromTop: number }) => void;
+  /** Notes to tint, e.g. the ones under the selected crescendo. */
+  rangeIds?: number[];
+  /** Notes that can't be played as written (circled red in the editor). */
+  issueIds?: number[];
+}
+
+const PROBLEM = "#e5484d";
+
+const RANGE = "#f0c040";
+
+/** A transparent layer over the page that turns a click into a page position. */
+function AddLayer({ height, systems, firstTop, spacing, centre, onAddAt }: {
+  height: number; systems: number; firstTop: number; spacing: number; centre: number;
+  onAddAt: (spot: { sys: number; x: number; yFromTop: number }) => void;
+}) {
+  return (
+    <rect x="0" y="0" width="688" height={height} fill="transparent" style={{ cursor: "crosshair" }}
+      data-testid="add-layer"
+      onClick={e => {
+        const svg = (e.currentTarget as SVGRectElement).ownerSVGElement;
+        const ctm = svg?.getScreenCTM();
+        if (!svg || !ctm) return;
+        const pt = new DOMPoint(e.clientX, e.clientY).matrixTransform(ctm.inverse());
+        // one system past the last is allowed, so notes can be added after the end
+        const sys = Math.max(0, Math.min(systems, Math.round((pt.y - firstTop - centre) / spacing)));
+        onAddAt({ sys, x: Math.max(CONTENT_X0 + 2, Math.min(CONTENT_X1 - 2, pt.x)), yFromTop: pt.y - (firstTop + sys * spacing) });
+      }} />
+  );
 }
 
 const UNSURE_OPACITY = 0.42;
@@ -281,8 +313,10 @@ function Rest({ glyph, x, top, col }: { glyph: Glyph; x: number; top: number; co
 /* ─── SHEET MUSIC ─── */
 export function SheetSVG({
   score, revealed, selected = null, onNote, editable, title = "Transcribed Score", highlight,
-  showConfidence, selectedHairpin = null, onHairpin,
+  showConfidence, selectedHairpin = null, onHairpin, addMode, onAddAt, rangeIds, issueIds,
 }: ScoreProps) {
+  const inRange = useMemo(() => new Set(rangeIds ?? []), [rangeIds]);
+  const problems = useMemo(() => new Set(issueIds ?? []), [issueIds]);
   const shown = revealed ?? score.events.length;
   const height = staffTop(score.systems - 1) + 112;
   const playing = useMemo(() => new Set(highlight ?? []), [highlight]);
@@ -375,6 +409,8 @@ export function SheetSVG({
               const source = legato ? legatoSource(score.events.slice(0, shown), note) : null;
               return (
                 <g key={note.id} opacity={showConfidence && !faded && isUnsure(note) ? UNSURE_OPACITY : 1}>
+                  {inRange.has(note.id) && <rect x={cx - 9} y={cy - 8} width="18" height="16" rx="4" fill={RANGE} opacity="0.28" />}
+                  {problems.has(note.id) && <circle cx={cx} cy={cy} r="9.5" fill="none" stroke={PROBLEM} strokeWidth="1.4" strokeDasharray="3 2" />}
                   {legato && (() => {
                     // The slur sits on the notehead side, away from the stems.
                     const label = legato === "hammer_on" ? "H" : "P";
@@ -415,6 +451,10 @@ export function SheetSVG({
 
       <Hairpins score={score} yOffset={68} maxOffset={104} clampLow topOf={staffTop} selected={selectedHairpin}
         onHairpin={onHairpin} editable={editable} />
+      {addMode && onAddAt && (
+        <AddLayer height={height} systems={score.systems} firstTop={FIRST_STAFF_Y} spacing={STAFF_SPACING}
+          centre={24} onAddAt={onAddAt} />
+      )}
     </svg>
   );
 }
@@ -422,15 +462,19 @@ export function SheetSVG({
 /* ─── GUITAR TAB ─── */
 export function TabSVG({
   score, revealed, selected = null, onNote, editable, title = "Guitar Tablature", highlight,
-  showConfidence, selectedHairpin = null, onHairpin,
+  showConfidence, selectedHairpin = null, onHairpin, addMode, onAddAt, rangeIds, issueIds,
 }: ScoreProps) {
   const shown = revealed ?? score.events.length;
   const height = tabTop(score.systems - 1) + 76;
+  const problems = useMemo(() => new Set(issueIds ?? []), [issueIds]);
   const playing = useMemo(() => new Set(highlight ?? []), [highlight]);
-  const assigned = useMemo(
-    () => assignFrets(score.events.slice(0, shown)),
-    [score.events, shown]
-  );
+  const inRange = useMemo(() => new Set(rangeIds ?? []), [rangeIds]);
+  // Finger the whole piece once; the reveal animation only chooses how much to show.
+  const fingering = useMemo(() => assignFrets(score.events), [score.events]);
+  const assigned = useMemo(() => {
+    const visible = new Set(score.events.slice(0, shown).map(e => e.id));
+    return fingering.filter(a => visible.has(a.event.id));
+  }, [fingering, score.events, shown]);
 
   return (
     <svg viewBox={`0 0 688 ${height}`} className="w-full" xmlns="http://www.w3.org/2000/svg">
@@ -462,6 +506,8 @@ export function TabSVG({
             opacity={showConfidence && isUnsure(event) ? UNSURE_OPACITY : 1}
             style={{ cursor: editable ? "pointer" : "default" }}>
             {(isSel || isPlaying) && <circle cx={event.x} cy={cy} r="9" fill={col} opacity="0.22" />}
+            {inRange.has(event.id) && <rect x={event.x - w / 2 - 3} y={cy - 8} width={w + 6} height="16" rx="4" fill={RANGE} opacity="0.3" />}
+            {problems.has(event.id) && <rect x={event.x - w / 2 - 3} y={cy - 8} width={w + 6} height="16" rx="4" fill="none" stroke={PROBLEM} strokeWidth="1.3" strokeDasharray="3 2" />}
             {legato && (() => {
               const letter = legato === "hammer_on" ? "h" : "p";
               if (sourceSpot && source && source.sys === event.sys && source.x < event.x) {
@@ -486,6 +532,10 @@ export function TabSVG({
 
       <Hairpins score={score} yOffset={67} topOf={tabTop} selected={selectedHairpin}
         onHairpin={onHairpin} editable={editable} />
+      {addMode && onAddAt && (
+        <AddLayer height={height} systems={score.systems} firstTop={FIRST_TAB_Y} spacing={TAB_SPACING}
+          centre={25} onAddAt={onAddAt} />
+      )}
     </svg>
   );
 }

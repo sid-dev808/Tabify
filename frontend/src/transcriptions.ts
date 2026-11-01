@@ -31,6 +31,10 @@ export interface StoredNote {
   a?: number;
   t?: string;
   hf?: number;
+  /** String chosen in the editor for TAB (0 = high e). */
+  st?: number;
+  /** Hammer-on / pull-off: index in this list of the note it slurs from. */
+  lf?: number;
 }
 
 /** A crescendo (<) or decrescendo (>) between two times in seconds. */
@@ -38,6 +42,8 @@ export interface StoredHairpin {
   k: "<" | ">";
   s: number;
   e: number;
+  /** 1 when the server detected it rather than the user drawing it. */
+  d?: 1;
 }
 
 export interface TranscriptionInput {
@@ -75,13 +81,17 @@ export async function saveTranscription(uid: string, input: TranscriptionInput) 
     if (typeof n.a === "number") out.a = Number(n.a.toFixed(2));
     if (n.t) out.t = n.t;
     if (n.hf) out.hf = n.hf;
+    if (typeof n.st === "number") out.st = n.st;
+    if (typeof n.lf === "number") out.lf = n.lf;
     return out;
   });
 
   return addDoc(transcriptionsRef(uid), {
     ...input,
     notes,
-    hairpins: (input.hairpins ?? []).map(h => ({ k: h.k, s: Number(h.s.toFixed(3)), e: Number(h.e.toFixed(3)) })),
+    hairpins: (input.hairpins ?? []).map(h => ({
+      k: h.k, s: Number(h.s.toFixed(3)), e: Number(h.e.toFixed(3)), ...(h.d ? { d: 1 as const } : {}),
+    })),
     noteCount: input.notes.length,
     createdAtMs: Date.now(),
     createdAt: serverTimestamp(),

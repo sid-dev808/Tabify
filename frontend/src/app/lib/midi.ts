@@ -31,7 +31,14 @@ export interface MidiNote {
   velocity?: number; // 1-127; defaults to 100
 }
 
-export function notesToMidiBytes(notes: MidiNote[]): Uint8Array {
+/** General MIDI programs, so the file opens as the right instrument elsewhere. */
+export const GM_PROGRAMS: Record<string, number> = {
+  guitar: 25, bass: 33, ukulele: 24, violin: 40, piano: 0, sax: 65, voice: 52,
+};
+
+export function notesToMidiBytes(notes: MidiNote[], instrument?: string): Uint8Array {
+  const drums = instrument === "drums";
+  const channel = drums ? 9 : 0;
   interface Ev { tick: number; order: number; bytes: number[] }
   const events: Ev[] = [];
 
@@ -41,8 +48,8 @@ export function notesToMidiBytes(notes: MidiNote[]): Uint8Array {
     // Every note needs at least one tick of length or it won't sound at all.
     const offTick = Math.max(onTick + 1, Math.round(note.end * TICKS_PER_SECOND));
     const velocity = Math.max(1, Math.min(127, Math.round(note.velocity ?? 100)));
-    events.push({ tick: onTick, order: 1, bytes: [0x90, pitch, velocity] });
-    events.push({ tick: offTick, order: 0, bytes: [0x80, pitch, 0x40] });
+    events.push({ tick: onTick, order: 1, bytes: [0x90 | channel, pitch, velocity] });
+    events.push({ tick: offTick, order: 0, bytes: [0x80 | channel, pitch, 0x40] });
   }
 
   // Note-offs sort before note-ons at the same tick so a repeated pitch
@@ -53,6 +60,8 @@ export function notesToMidiBytes(notes: MidiNote[]): Uint8Array {
     // tempo meta event at tick 0
     ...vlq(0), 0xff, 0x51, 0x03,
     (MICROS_PER_QUARTER >> 16) & 0xff, (MICROS_PER_QUARTER >> 8) & 0xff, MICROS_PER_QUARTER & 0xff,
+    // program change at tick 0 (drums use channel 10 and need none)
+    ...(drums ? [] : [...vlq(0), 0xc0 | channel, GM_PROGRAMS[instrument ?? ""] ?? 0]),
   ];
 
   let last = 0;
@@ -70,8 +79,8 @@ export function notesToMidiBytes(notes: MidiNote[]): Uint8Array {
   return new Uint8Array(bytes);
 }
 
-export function notesToMidiBlob(notes: MidiNote[]): Blob {
-  const bytes = notesToMidiBytes(notes);
+export function notesToMidiBlob(notes: MidiNote[], instrument?: string): Blob {
+  const bytes = notesToMidiBytes(notes, instrument);
   // Copy into a fresh buffer so the Blob never sees a SharedArrayBuffer view.
   return new Blob([bytes.slice().buffer], { type: "audio/midi" });
 }

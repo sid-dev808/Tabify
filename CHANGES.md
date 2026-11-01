@@ -1,3 +1,105 @@
+# Changes — Nov 2026 (2): harmonics, recording quality, playable transcriptions
+
+### A. Far more real harmonics are found
+Harmonics are now judged by a small trained model instead of fixed
+thresholds. It also measures how long a note really rings, because the
+transcriber was cutting harmonics short. Measured on recordings each model
+never saw: **74–87% of real harmonics found, up from 43–52%**, with 87–100% of
+harmonic marks correct, and **none** marked in 445 notes of music with no
+harmonics.
+
+### B. Recording captures much more of the instrument
+- The browser's voice-call filters are off: noise suppression (it fades
+  sustained notes), automatic gain (it flattens crescendos) and echo
+  cancellation.
+- Takes upload as **lossless WAV** at the server's own sample rate (about
+  2.6 MB a minute) instead of heavily compressed audio. Older browsers fall
+  back to the highest-quality compression available.
+- A **live level meter** says "too quiet", "good" or "clipping" while you play.
+- **Choose your microphone** (an external or USB mic beats a laptop's). The
+  choice is remembered.
+- Recording stops on its own at the 5-minute limit, instead of failing on
+  upload.
+- After transcribing, **Review says if the take was quiet, distorted or
+  noisy**, and what to change next time.
+
+### C. Transcriptions are checked against what a player can physically do
+- Hammer-ons and pull-offs now come with the note they slur from, straight
+  from the server. That fixes "hammer-on from fret 12 to fret 3" and slurs
+  across strings.
+- Two notes on one string at once: the first is shortened automatically.
+- Impossible chords (more than a 5-fret stretch, or more than 4 fingers): the
+  least certain note is marked unsure.
+- Notes outside the instrument's range are moved by an octave when the audio
+  agrees; otherwise they're marked unsure.
+- Anything still impossible is **circled red in Edit**, with a plain
+  explanation and a one-click fix ("Play G3 on the D string", "It was picked —
+  remove the hammer-on", "Shorten E4"…). A banner counts them, with **Check
+  next**.
+
+---
+
+# Changes — Nov 2026: playable TAB, instrument playback, editing
+
+### A. TAB picks the easiest place to play each note
+The whole piece is fingered at once, choosing low frets, small hand shifts,
+chords within a four-fret stretch, and hammer-ons / pull-offs on the same
+string as the note they slur from. E3 now comes out as D-string fret 2, not
+A-string fret 7.
+
+### B. Open strings are offered, not forced
+A note is only put on an open string when it can't be fretted (or the
+alternative is a big stretch). Where an open string would work, the editor
+says so: **Use open string** or **Keep fret N** per note, a **Check next**
+banner, and **Use open strings for all**.
+
+### C. Choose where each note is played
+Select a note and **Where to play it** lists every string and fret that plays
+it. Your choice is kept, saved with the project, and ↑ / ↓ then move the note
+along that string. **Back to the easiest position** undoes it.
+
+### D. Add notes, and change their length and timing
+- **+ Add notes** (or the **A** key), then click the staff. On sheet music the
+  height sets the pitch; on TAB you click the string. New notes can be
+  sixteenth to whole notes.
+- **+ Add a note after** repeats the selected note right after it.
+- **Length** buttons (sixteenth to whole) and **← Earlier / Later →** (also
+  the ← / → keys) work on any note.
+
+### E. "Hear it" sounds like the instrument
+Guitar, bass and ukulele use a plucked-string model (Karplus-Strong), tuned to
+within 1 cent. Piano uses decaying partials; violin, sax and voice use shaped,
+sustained tones; drums use kick, snare and hat sounds. Techniques are heard
+too: vibrato, tremolo re-picks, a hammer-on or pull-off with no pick attack,
+and bell-like harmonics. MIDI downloads are tagged with the instrument, so
+they open as a guitar (or piano…) elsewhere.
+
+### F. Crescendos land exactly on the notes you pick
+A hairpin now covers exactly the notes from the first one you tapped to the
+last, and is drawn from notehead to notehead. Select it to see which notes it
+covers (they're tinted) and move either end one note at a time with ◀ ▶.
+
+### G. Crescendos and decrescendos are detected
+The server marks runs of 4 or more notes that steadily get louder or softer.
+These are shown as "detected" in Edit and can be adjusted or removed like any
+other hairpin. On the test recordings they were right 92–100% of the time,
+with 85% of real hairpins found.
+
+### H. Detection changes
+| | Before | Now |
+|---|---|---|
+| Unsure-note threshold | 85% | **92%**. Notes above it were right 95–99% of the time. |
+| Pull-offs found | 67–70% | **82–96%** |
+| Vibrato found | 64–86% | **83–100%** |
+| Harmonic false alarms | some | **none on the test set**, by requiring 0.5 s of ringing |
+
+### I. Navigation
+The Tabify logo in the top-left is a home button on every screen; it asks
+first if leaving would lose an unsaved take. **Back** sits in the middle of the
+bar.
+
+---
+
 # Changes — Oct 2026: accurate notes, confidence, techniques, dynamics
 
 ### A. Fewer wrong notes

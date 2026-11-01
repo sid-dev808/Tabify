@@ -33,26 +33,27 @@ octave "ghosts", and tremolo picking written as a pile of separate notes.
 
 Each note has a `confidence` between 0 and 1, calibrated against these takes:
 
-| Confidence | Notes that were right (browser-like audio) |
-|---|---|
-| 0.95 or more | 94% |
-| 0.85 – 0.95 | 91% |
-| below 0.85 | about 45% |
+| Confidence | Clean audio: right | Browser-like audio: right |
+|---|---|---|
+| 0.92 or more | 99% | 95% |
+| 0.85 – 0.92 | 100% | 90% |
+| below 0.85 | about 27% | about 47% |
 
-The editor shows notes below 0.85 faded as "unsure" and offers **Check next**
+The editor shows notes below **0.92** faded as "unsure" and offers **Check next**
 and **Remove all unsure**. We flag them rather than deleting them, because
 removing them automatically didn't improve accuracy: about half of them are
 real notes.
 
 ### Techniques (precision = how often a flag is right, recall = how many real ones are found)
 
-| Technique | Clean: precision / recall | Browser-like: precision / recall |
-|---|---|---|
-| Hammer-on | 97% / 100% | 93% / 85% |
-| Pull-off | 90% / 67% | 86% / 70% |
-| Vibrato | 97% / 86% | 96% / 64% |
-| Tremolo picking | 91% / 97% | 72% / 41% |
-| Natural harmonic | 88% / 61% | 100% / 43% |
+| Technique | Clean: precision / recall | Browser-like: precision / recall | Change in Nov 2026 |
+|---|---|---|---|
+| Hammer-on | 100% / 100% | 93% / 85% | precision up on clean audio |
+| Pull-off | 92% / 82% | 90% / 96% | recall up from 67% / 70% |
+| Vibrato | 95% / 100% | 91% / 83% | recall up from 86% / 64% |
+| Tremolo picking | 91% / 97% | 72% / 41% | unchanged |
+| Natural harmonic | 87% / 87% * | 100% / 74% * | learned model (Nov 2026); was 100% / 43–52% |
+| Crescendo / decrescendo | 92% / 85% | 100% / 85% | new; 1 false marking in 26 takes without any |
 
 The detectors are tuned to be cautious. A wrong technique mark is more
 annoying than a missing one, because adding a mark in the editor takes one
@@ -65,6 +66,10 @@ fair, but real recordings will score differently. The harmonic and vibrato
 thresholds are the ones most worth re-checking on your own recordings.
 
 ---
+
+\* Harmonic numbers are from grouped 5-fold cross-validation, so each take is
+scored by a model that never saw it. On 16 more takes with no harmonics at all
+(445 notes), it marked none.
 
 ## The pipeline
 
@@ -99,17 +104,87 @@ thresholds are the ones most worth re-checking on your own recordings.
    - **Hammer-on / pull-off.** A new pitch 1–5 semitones from the previous
      note, where the previous note is still ringing, no other note is
      sounding, and SwiftF0's loudness barely rises. The limit is 2 dB for a
-     hammer-on and 3 dB for a pull-off, which plucks the string slightly. A
-     real pick rises by about 12 dB (10th percentile 5 dB).
+     hammer-on. A pull-off plucks the string slightly, so it may rise 3.2 dB,
+     or up to 5.5 dB when there is no pick click (energy above 2 kHz rising
+     less than 14 dB). A real pick rises by about 12 dB (10th percentile 5 dB).
+     basic-pitch often ends the first note early on quiet audio, so "still
+     ringing" is also checked in SwiftF0's pitch curve at the old pitch, up to
+     0.25 s after the note's end. Unsure notes and overtones sounding at the
+     same time no longer block the detection.
    - **Vibrato.** SwiftF0's pitch curve over the note, detrended, must have at
-     least 60% of its wobble at 3.5–9 Hz, and that wobble must be at least
-     20 cents wide. Notes with vibrato were 32+ cents (10th percentile). Notes
+     least 50% of its wobble at 3.5–9 Hz, and that wobble must be at least
+     20 cents wide. The curve is read for as long as SwiftF0 still hears the
+     pitch, not only until basic-pitch's note ends: held notes with vibrato
+     were often cut short, which hid the wobble. Notes with vibrato were 32+ cents (10th percentile). Notes
      without were 12.5 cents or less (90th percentile).
-   - **Natural harmonic.** The note must be at a pitch an open string makes as
-     a harmonic (+12, +19, +24 or +28 semitones, at the 12th, 7th, 5th or 4th
-     fret), with nothing else sounding, and at least 0.4 s long, since
-     harmonics are left to ring. Its spectrum must also be fundamental-heavy
-     (purity ≥ 0.30) with a soft attack (brightness ≤ 0.12).
+   - **Natural harmonic.** Candidates are unaccompanied notes at a pitch an
+     open string makes as a harmonic (+12, +19, +24 or +28 semitones, at the
+     12th, 7th, 5th or 4th fret). A logistic model then decides, from six
+     measurements:
+     - how much of the energy sits in the fundamental,
+     - how bright the attack is (a pick clicks; a touched harmonic doesn't),
+     - how long the note really rings, measured from SwiftF0 rather than
+       basic-pitch, which cuts harmonics short,
+     - the levels of partials 2, 3 and 2–6 relative to the fundamental (a
+       harmonic's fall away steeply).
+
+     It was trained on both test sets, and a harmonic needs a probability of
+     at least 0.9. The note is then lengthened to its real ringing time.
+
+     Before this, about half of all real harmonics were missed. 11 of the 23
+     misses were notes basic-pitch had ended early, and 12 were bell-like but
+     not "pure" enough for the old fixed threshold.
+6. **Dynamics.** Each note's attack level is read from SwiftF0's loudness
+   curve (chords count once, at their loudest note). A run of 4 or more
+   consecutive notes whose level rises (crescendo) or falls (decrescendo)
+   steadily — fitted change of at least 9 dB, R² ≥ 0.8, no note moving more
+   than 1.5 dB against the trend — becomes a hairpin from its first note to
+   its last. Ordinary picking varies by about 4 dB note to note, which is why
+   the bar is 9 dB.
+
+7. **Instrument range.** A note the instrument can't sound (below the low
+   string, or above the top of the neck) is moved by octaves into range when
+   basic-pitch also hears the corrected pitch. Otherwise it is kept but
+   marked unsure.
+
+## Playability (frontend, `lib/playability.ts`)
+
+After a guitar take is fingered, every spot one player couldn't play as
+written is found:
+- a hammer-on or pull-off across two strings, or more than 5 frets,
+- two notes on one string at once,
+- a chord wider than 5 frets, or needing more than 4 fingers (a barre counts
+  as one),
+- a jump of more than 7 frets in under 0.15 s,
+- a note outside the neck.
+
+On a fresh transcription, the safe fixes are applied automatically:
+overlapping notes on a string are shortened, and impossible slurs are moved
+onto one string or dropped. The least certain note of an impossible chord is
+marked unsure rather than deleted. Anything left over is circled red in Edit,
+with an explanation and a one-click fix.
+
+The server now sends which note each hammer-on or pull-off slurs from
+(`id` / `legato_from`), so the screen never has to guess. Guessing was the
+source of the "hammer-on from fret 12 to fret 3" reports.
+
+Across the 62 test takes (1,191 notes), the code in production on Nov 1 had 8
+spots of two notes sounding on one string. The new fingering avoids open
+strings, so it starts with 21 problems, and after the automatic fixes 1 is
+left: a chord whose least certain note is marked unsure.
+
+## Recording
+
+The recorder switches off the browser's voice-call processing (noise
+suppression, automatic gain, echo cancellation), all of which damage music.
+It captures raw samples and uploads a lossless 22.05 kHz WAV, about 2.6 MB a
+minute, instead of 32–64 kbps Opus. It shows a live level meter with advice
+("too quiet", "clipping"), lets you choose the microphone, and stops at the
+5-minute limit.
+
+The server returns `recording: {peak_db, snr_db, clipped_pct, advice}`.
+Review then tells the player if the take was quiet, distorted or noisy, and
+what to change next time.
 
 ## API fields
 
@@ -132,14 +207,18 @@ back. Each note gains these fields:
 groups of fields appear only when they apply. Older frontends ignore all the
 new fields.
 
+The response also has `dynamics`, a list of detected hairpins:
+`{"kind": "cresc" | "decresc", "start": <first note's start>, "end": <last note's start>}`.
+
 ## Cost on Render's free instance
 
 These were measured with the process held to 0.1 CPU (10 ms on, 90 ms off) on
 a 5-minute clip:
 
-- **Time:** 106 s → 152 s. That is well inside gunicorn's 300 s timeout, and
-  `/api/health` kept answering in under 0.2 s throughout.
-- **Peak memory:** 546 MB before, 541 MB now, so no increase. This needed
+- **Time:** 106 s with plain basic-pitch → 152–175 s now. That is inside
+  gunicorn's 300 s timeout, and `/api/health` kept answering in under a
+  second throughout.
+- **Peak memory:** 546 MB before, 497–541 MB now, so no increase. This needed
   three changes:
   - SwiftF0's ONNX memory arena is off, which saves 170 MB on long clips.
   - SwiftF0 runs before basic-pitch, so the two peaks never stack.

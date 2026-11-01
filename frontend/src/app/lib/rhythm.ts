@@ -19,13 +19,17 @@ export interface ApiNote {
   techniques?: string[];
   /** Natural harmonics: the fret touched (12, 7, 5 or 4). */
   harmonic_fret?: number;
+  /** Server-side id, and for a hammer-on / pull-off the id of the note it slurs from. */
+  id?: number;
+  legato_from?: number;
   tremolo_rate?: number;
   vibrato_rate?: number;
   vibrato_cents?: number;
 }
 
-/** Below this a note is shown as "unsure" for the user to check. */
-export const UNSURE_BELOW = 0.85;
+/** Below this a note is shown as "unsure" for the user to check. Notes at or above
+    it were right 95-99% of the time on the test recordings. */
+export const UNSURE_BELOW = 0.92;
 
 /** Note values we are willing to write, longest first, measured in quarter beats. */
 export type Glyph = "w" | "h." | "h" | "q." | "q" | "e." | "e" | "s";
@@ -191,6 +195,10 @@ export interface ScoreEvent {
   amplitude: number;
   techniques: Technique[];
   harmonicFret?: number;
+  /** String the user chose for this note in TAB (0 = high e). Unset = automatic. */
+  string?: number;
+  /** Event id of the note a hammer-on / pull-off slurs from, when known. */
+  legatoFrom?: number;
 }
 
 export function cleanTechniques(list: string[] | undefined): Technique[] {
@@ -235,6 +243,14 @@ export function quantizeNotes(apiNotes: ApiNote[], tempo: Tempo): ScoreEvent[] {
       ...(n.harmonic_fret ? { harmonicFret: n.harmonic_fret } : {}),
     });
   }
+
+  // a slur names its source by the server's id; translate that to our event id
+  const byServerId = new Map<number, number>();
+  sorted.forEach((n, i) => { if (typeof n.id === "number") byServerId.set(n.id, events[i].id); });
+  sorted.forEach((n, i) => {
+    const from = typeof n.legato_from === "number" ? byServerId.get(n.legato_from) : undefined;
+    if (from !== undefined && events[i].techniques.some(t => t === "hammer_on" || t === "pull_off")) events[i].legatoFrom = from;
+  });
 
   return events;
 }

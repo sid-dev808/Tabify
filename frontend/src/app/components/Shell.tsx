@@ -1,4 +1,4 @@
-import { forwardRef, type InputHTMLAttributes, type ReactNode } from "react";
+import { createContext, forwardRef, useContext, type InputHTMLAttributes, type ReactNode } from "react";
 import { ArrowLeft, Music2 } from "lucide-react";
 
 /* Shared chrome used by every screen, so the dark Tabify shell, the nav bar
@@ -12,30 +12,52 @@ export function Screen({ children, className = "" }: { children: ReactNode; clas
   );
 }
 
+/** Where the logo takes you. App provides it; screens outside the signed-in flow
+    (setup, sign-in) have no home to go to, so the logo is plain there. */
+export const HomeContext = createContext<(() => void) | null>(null);
+
+/** The bar at the top of every screen: the Tabify logo in the corner is always
+    the way home, Back sits in the middle, and the screen's name on the right. */
 export function NavBar({ onBack, title, right }: {
   onBack?: () => void; title?: string; right?: ReactNode;
 }) {
+  const goHome = useContext(HomeContext);
+  const logo = (
+    <>
+      <div className="w-7 h-7 rounded-lg bg-[#3b82f6] flex items-center justify-center shadow-[0_0_12px_rgba(59,130,246,0.55)]">
+        <Music2 size={14} className="text-white" />
+      </div>
+      <span style={{ fontFamily: "Fraunces,serif" }} className="text-[#f0ece4] font-medium tracking-wide text-lg hidden sm:inline">
+        Tabify
+      </span>
+    </>
+  );
   return (
-    <header className="flex items-center justify-between px-6 py-4 border-b border-white/5 shrink-0">
-      {onBack ? (
-        <button onClick={onBack}
-          className="flex items-center gap-1.5 text-[#9490a0] hover:text-[#f0ece4] transition-colors text-sm">
-          <ArrowLeft size={14} /><span>Back</span>
-        </button>
-      ) : (
-        <div className="flex items-center gap-2.5">
-          <div className="w-7 h-7 rounded-lg bg-[#3b82f6] flex items-center justify-center shadow-[0_0_12px_rgba(59,130,246,0.55)]">
-            <Music2 size={14} className="text-white" />
-          </div>
-          <span style={{ fontFamily: "Fraunces,serif" }} className="text-[#f0ece4] font-medium tracking-wide text-lg">
-            Tabify
-          </span>
-        </div>
-      )}
-      {title && (
-        <span className="text-[10px] text-[#5e5a70] uppercase tracking-[0.15em] font-medium">{title}</span>
-      )}
-      <div className="w-16 flex justify-end">{right}</div>
+    <header className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 px-6 py-4 border-b border-white/5 shrink-0">
+      <div className="flex justify-start">
+        {goHome ? (
+          <button onClick={goHome} title="Home" aria-label="Tabify home"
+            className="flex items-center gap-2.5 rounded-lg hover:opacity-85 transition-opacity">
+            {logo}
+          </button>
+        ) : (
+          <div className="flex items-center gap-2.5">{logo}</div>
+        )}
+      </div>
+      <div className="flex justify-center">
+        {onBack && (
+          <button onClick={onBack}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[#9490a0] hover:text-[#f0ece4] hover:bg-white/5 transition-colors text-sm">
+            <ArrowLeft size={14} /><span>Back</span>
+          </button>
+        )}
+      </div>
+      <div className="flex justify-end items-center gap-3 min-w-0">
+        {title && (
+          <span className="text-[10px] text-[#5e5a70] uppercase tracking-[0.15em] font-medium truncate">{title}</span>
+        )}
+        {right}
+      </div>
     </header>
   );
 }
@@ -90,11 +112,13 @@ export const Field = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputE
   }
 );
 
-export function Notice({ kind = "error", children }: { kind?: "error" | "success"; children: ReactNode }) {
+export function Notice({ kind = "error", children }: { kind?: "error" | "success" | "info"; children: ReactNode }) {
   if (!children) return null;
   const styles = kind === "error"
     ? "bg-[#e8603c]/10 border-[#e8603c]/25 text-[#e8917c]"
-    : "bg-[#30d8a0]/10 border-[#30d8a0]/25 text-[#5fe0b8]";
+    : kind === "info"
+      ? "bg-[#f0c040]/8 border-[#f0c040]/22 text-[#e8d9a8]"
+      : "bg-[#30d8a0]/10 border-[#30d8a0]/25 text-[#5fe0b8]";
   return (
     <div className={`rounded-xl border px-4 py-3 text-[13px] leading-relaxed ${styles}`} role="alert">
       {children}

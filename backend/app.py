@@ -541,7 +541,8 @@ GM_PROGRAMS = {"guitar": 25, "bass": 33, "ukulele": 24, "violin": 40, "piano": 0
 
 
 def run_analysis(audio_path, instrument, min_freq, max_freq):
-    """Notes with confidence and techniques, as transcription.Note objects."""
+    """(notes, hairpins): transcription.Note objects with confidence and techniques,
+    plus detected crescendos / decrescendos."""
     audio, sample_rate = sf.read(audio_path, dtype="float32")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
@@ -572,8 +573,46 @@ def run_analysis(audio_path, instrument, min_freq, max_freq):
     model_output.pop("contour", None)   # pitch-bend detail we don't use; ~25 MB on a long clip
 
     notes = note_analysis.analyse(model_output, swift, audio, sample_rate, instrument, min_freq, max_freq)
+    try:
+        hairpins = note_analysis.detect_dynamics(notes, swift, audio, sample_rate)
+    except Exception as exc:  # noqa: BLE001 - dynamics are a bonus, never a failure
+        print(f"[tabify] dynamics detection failed ({type(exc).__name__}: {exc})")
+        hairpins = []
     del model_output, swift, audio
-    return notes
+    return notes, hairpins
+
+
+def recording_quality(path):
+    """How good the take is as a recording, so the app can say how to make the next
+    one better: loudest point, how far the playing sits above the room's noise, and
+    how much of it hit the top of the scale (clipping)."""
+    try:
+        audio, rate = sf.read(path, dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        if len(audio) < rate // 4:
+            return None
+        hop = max(1, int(rate * 0.05))
+        frames = audio[: len(audio) // hop * hop].reshape(-1, hop)
+        rms_db = 20 * np.log10(np.sqrt(np.mean(frames ** 2, axis=1)) + 1e-9)
+        peak = float(np.max(np.abs(audio)))
+        # the room's noise: the quietest stretch, or the moment before playing starts
+        lead = rms_db[: max(1, int(0.3 * rate / hop))]
+        noise = min(float(np.percentile(rms_db, 10)), float(np.median(lead)))
+        signal = float(np.percentile(rms_db, 95))
+        clipped = float(np.mean(np.abs(audio) >= 0.99)) * 100
+        snr = signal - noise
+        advice = None
+        if clipped > 0.05:
+            advice = "clipping"         # distorted: move the mic back or lower the input
+        elif 20 * math.log10(peak + 1e-9) < -24:
+            advice = "quiet"            # move closer or raise the input
+        elif snr < 15:
+            advice = "noisy"            # the room is loud compared with the playing
+        return {"peak_db": round(20 * math.log10(peak + 1e-9), 1), "snr_db": round(snr, 1),
+                "clipped_pct": round(clipped, 3), "advice": advice}
+    except Exception:  # noqa: BLE001 - advice only
+        return None
 
 
 def notes_to_midi(notes, instrument):
@@ -814,13 +853,19 @@ def transcribe():
     min_freq, max_freq = INSTRUMENT_FREQUENCY_BOUNDS.get(instrument, (None, None))
 
     notes = None
+    dynamics = []
     engine = "basic-pitch"
     if note_analysis is not None and USE_ANALYSIS:
         try:
-            analysed = run_analysis(canonical_path, instrument, min_freq, max_freq)
+            analysed, hairpins = run_analysis(canonical_path, instrument, min_freq, max_freq)
+            dynamics = [{"kind": h.kind, "start": round(h.start, 4), "end": round(h.end, 4)} for h in hairpins]
             midi_data = notes_to_midi(analysed, instrument)
+            ids = {id(n): i for i, n in enumerate(sorted(analysed, key=lambda m: (m.start, m.pitch)))}
             notes = [
                 {
+                    "id": ids[id(n)],
+                    **({"legato_from": ids[id(n.legato_from)]}
+                       if n.legato_from is not None and id(n.legato_from) in ids else {}),
                     "start": round(float(n.start), 4),
                     "end": round(float(n.end), 4),
                     "pitch_midi": int(n.pitch),
@@ -839,7 +884,7 @@ def transcribe():
             engine = "tabify-analysis"
         except Exception as exc:  # noqa: BLE001 - fall back to the plain model below
             print(f"[tabify] note analysis failed, using plain basic-pitch: {type(exc).__name__}: {exc}")
-            notes = None
+            notes, dynamics = None, []
 
     if notes is None:
         try:
@@ -881,7 +926,8 @@ def transcribe():
             "created": time.time(),
         }
 
-    return jsonify({"job_id": job_id, "notes": notes, "duration": duration, "engine": engine})
+    return jsonify({"job_id": job_id, "notes": notes, "duration": duration, "engine": engine,
+                    "dynamics": dynamics, "recording": recording_quality(canonical_path)})
 
 
 @app.route("/api/download/<job_id>/midi", methods=["GET"])
