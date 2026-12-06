@@ -14,18 +14,24 @@ requests
 imageio-ffmpeg
 numpy
 scipy
-librosa
 soundfile
 pretty_midi
-mir_eval
-basic-pitch
+# basic-pitch itself is NOT installed: its model (models/nmp.onnx) and the note
+# decoding Tabify uses are vendored in bp_lite.py (Apache-2.0). The package
+# pulled in librosa, mir_eval, resampy, numba, scikit-learn and a TFLite or
+# TensorFlow runtime, none of which the server uses — slower builds, ~2 s more
+# start-up, and more memory.
 
 # Transcription runtime. basic-pitch does not install a usable one on every
 # platform: on Linux with Python < 3.11 it pulls tflite-runtime, whose wheel is
 # built against NumPy 1.x and cannot load a model under NumPy 2 (the
 # "_ARRAY_API not found" / "nmp.tflite cannot be loaded" failure on Render).
 # onnxruntime works identically on macOS and Linux and is NumPy-2 clean, so
-# app.py selects it explicitly. Keep this pinned here even though basic-pitch
+# app.py selects it explicitly. Keep this pinned here even though # basic-pitch itself is NOT installed: its model (models/nmp.onnx) and the note
+# decoding Tabify uses are vendored in bp_lite.py (Apache-2.0). The package
+# pulled in librosa, mir_eval, resampy, numba, scikit-learn and a TFLite or
+# TensorFlow runtime, none of which the server uses — slower builds, ~2 s more
+# start-up, and more memory.
 # does not ask for it.
 onnxruntime
 

@@ -45,80 +45,15 @@ import uuid
 from functools import wraps
 
 import soundfile as sf
-from basic_pitch import (
-    CT_PRESENT,
-    ONNX_PRESENT,
-    TFLITE_PRESENT,
-    TF_PRESENT,
-    FilenameSuffix,
-    build_icassp_2022_model_path,
-)
-from basic_pitch.inference import Model, predict
+import sys as _sys0
+_sys0.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # bp_lite.py / transcription.py sit beside app.py
 import numpy as np
-
-# ─── KEEP NUMBA OUT OF THE REQUEST PATH ───
-# basic-pitch reaches into librosa for five small helpers: load(),
-# frames_to_time(), midi_to_hz(), hz_to_midi() and cqt_frequencies(). But the
-# first touch of librosa.load imports librosa.core.audio and librosa.util.utils,
-# whose @guvectorize decorators JIT-compile ten numba kernels (_localmax,
-# _localmin, __peak_pick, _zc_wrapper, ...) that basic-pitch never calls.
-#
-# That compile costs ~16 s and ~190 MB on a fast machine. On Render's
-# fraction-of-a-CPU, 512 MB instance it runs for minutes at the edge of memory:
-# warm-up never finishes, requests die mid-flight with no response (so the
-# browser reports a missing CORS header), and when it does complete it can fail
-# with "no compiled object yet for <Library ...>".
-#
-# So basic-pitch gets these five functions directly, written in numpy with the
-# exact formulas librosa uses (verified bit-for-bit against librosa's output).
-# librosa's numba modules are then never imported, and nothing is compiled.
-# Set TABIFY_USE_LIBROSA=1 to fall back to real librosa.
-class _LibrosaShim:
-    """The slice of librosa basic-pitch's predict() path actually uses."""
-
-    @staticmethod
-    def load(path, sr=22050, mono=True, **_ignored):
-        audio, native_sr = sf.read(str(path), dtype="float32", always_2d=True)
-        audio = audio.mean(axis=1) if mono else audio.T
-        if sr is not None and native_sr != sr:
-            # Uploads are transcoded to 22.05 kHz first, so this only runs for
-            # direct callers; polyphase resampling needs no JIT.
-            from math import gcd
-            from scipy.signal import resample_poly
-            g = gcd(int(native_sr), int(sr))
-            audio = resample_poly(audio, int(sr) // g, int(native_sr) // g, axis=-1).astype(np.float32)
-            native_sr = sr
-        return np.ascontiguousarray(audio, dtype=np.float32), native_sr
-
-    @staticmethod
-    def midi_to_hz(notes):
-        return 440.0 * (2.0 ** ((np.asanyarray(notes) - 69.0) / 12.0))
-
-    @staticmethod
-    def hz_to_midi(frequencies):
-        return 12 * (np.log2(np.asanyarray(frequencies)) - np.log2(440.0)) + 69
-
-    class core:  # noqa: N801 - mirrors the librosa.core namespace
-        @staticmethod
-        def frames_to_time(frames, *, sr=22050, hop_length=512, n_fft=None):
-            offset = int(n_fft // 2) if n_fft else 0
-            samples = (np.asanyarray(frames) * hop_length + offset).astype(int)
-            return np.asanyarray(samples) / float(sr)
-
-        @staticmethod
-        def cqt_frequencies(n_bins, *, fmin, bins_per_octave=12, tuning=0.0):
-            correction = 2.0 ** (float(tuning) / bins_per_octave)
-            return correction * fmin * 2.0 ** (np.arange(0, n_bins, dtype=float) / bins_per_octave)
-
-
-LIBROSA_SHIMMED = os.environ.get("TABIFY_USE_LIBROSA", "").strip() not in ("1", "true", "yes")
-if LIBROSA_SHIMMED:
-    import basic_pitch.inference as _bp_inference
-    import basic_pitch.note_creation as _bp_note_creation
-
-    _bp_inference.librosa = _LibrosaShim
-    _bp_note_creation.librosa = _LibrosaShim
-    print("[tabify] basic-pitch is using the numpy librosa shim (no numba JIT)")
+# basic-pitch's model and note decoding, vendored (bp_lite.py) so the server no
+# longer imports the basic-pitch package — which loads mir_eval, scipy.stats,
+# resampy and numba (~2 s even on a fast laptop) and installs a TFLite or
+# TensorFlow runtime we never use. Results are bit-identical (TESTING.md).
+import bp_lite
+LIBROSA_SHIMMED = True   # kept for /api/diagnostics: librosa is no longer used at all
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
 
@@ -342,14 +277,6 @@ def wav_duration_seconds(path):
 # that behaves identically on every platform we run on, it is NumPy-2 clean,
 # it loads in milliseconds, and its model file ships inside the package.
 # Set BASIC_PITCH_BACKEND to force a specific one (onnx / coreml / tflite / tf).
-BACKEND_PREFERENCE = [
-    ("onnx", FilenameSuffix.onnx, ONNX_PRESENT),
-    ("coreml", FilenameSuffix.coreml, CT_PRESENT),
-    ("tflite", FilenameSuffix.tflite, TFLITE_PRESENT),
-    ("tf", FilenameSuffix.tf, TF_PRESENT),
-]
-
-
 def build_onnx_session(path):
     """An ONNX Runtime session that cannot starve a CPU-capped container.
 
@@ -370,35 +297,16 @@ def build_onnx_session(path):
 
 
 def load_transcription_model():
-    """Return (model, backend_name, failure_notes). Never raises."""
-    forced = os.environ.get("BASIC_PITCH_BACKEND", "").strip().lower()
-    # A forced backend goes first; sorted() is stable so the rest keep their order.
-    candidates = sorted(BACKEND_PREFERENCE, key=lambda entry: 0 if entry[0] == forced else 1)
-
-    notes = []
-    for name, suffix, installed in candidates:
-        if not installed:
-            notes.append(f"{name}: runtime not installed")
-            continue
-        path = build_icassp_2022_model_path(suffix)
-        if not path.exists():
-            notes.append(f"{name}: model file missing ({path})")
-            continue
-        try:
-            model = Model(path)
-            if name == "onnx":
-                model.model = build_onnx_session(path)
-        except Exception as exc:  # noqa: BLE001 - try the next backend instead
-            notes.append(f"{name}: {type(exc).__name__}: {exc}")
-            continue
-        print(f"[tabify] transcription backend: {name} ({path.name})")
-        return model, name, notes
-
-    print("[tabify] NO TRANSCRIPTION BACKEND AVAILABLE:")
-    for note in notes:
-        print(f"[tabify]   - {note}")
-    print("[tabify] fix: add 'onnxruntime' to backend/requirements.txt and redeploy")
-    return None, None, notes
+    """Return (onnx_session, backend_name, failure_notes). Never raises."""
+    try:
+        session = build_onnx_session(bp_lite.MODEL_PATH)
+    except Exception as exc:  # noqa: BLE001
+        note = f"onnx: {type(exc).__name__}: {exc}"
+        print(f"[tabify] NO TRANSCRIPTION BACKEND AVAILABLE: {note}")
+        print("[tabify] fix: check backend/models/nmp.onnx exists and onnxruntime is installed")
+        return None, None, [note]
+    print(f"[tabify] transcription backend: onnx ({os.path.basename(bp_lite.MODEL_PATH)})")
+    return session, "onnx", []
 
 
 # Loaded once at boot rather than per request, so a misconfigured deploy fails
@@ -451,7 +359,7 @@ def run_prediction(audio_path, min_freq, max_freq):
     """predict(), retrying once against a poisoned numba cache."""
     def attempt():
         with INFERENCE_LOCK:
-            return predict(
+            return bp_lite.predict(
                 audio_path,
                 MODEL,
                 minimum_frequency=min_freq,
@@ -481,7 +389,7 @@ import sys as _sys
 _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # transcription.py sits beside app.py
 try:
     import transcription as note_analysis
-    from basic_pitch.inference import run_inference as _bp_run_inference
+    _bp_run_inference = bp_lite.run_inference
     ANALYSIS_NOTE = None
 except Exception as _exc:  # noqa: BLE001
     note_analysis = None
@@ -540,7 +448,7 @@ GM_PROGRAMS = {"guitar": 25, "bass": 33, "ukulele": 24, "violin": 40, "piano": 0
                "sax": 65, "voice": 52}
 
 
-def run_analysis(audio_path, instrument, min_freq, max_freq):
+def run_analysis(audio_path, instrument, min_freq, max_freq, bpm=None):
     """(notes, hairpins): transcription.Note objects with confidence and techniques,
     plus detected crescendos / decrescendos."""
     audio, sample_rate = sf.read(audio_path, dtype="float32")
@@ -572,7 +480,7 @@ def run_analysis(audio_path, instrument, min_freq, max_freq):
         model_output = infer()
     model_output.pop("contour", None)   # pitch-bend detail we don't use; ~25 MB on a long clip
 
-    notes = note_analysis.analyse(model_output, swift, audio, sample_rate, instrument, min_freq, max_freq)
+    notes = note_analysis.analyse(model_output, swift, audio, sample_rate, instrument, min_freq, max_freq, bpm=bpm)
     try:
         hairpins = note_analysis.detect_dynamics(notes, swift, audio, sample_rate)
     except Exception as exc:  # noqa: BLE001 - dynamics are a bonus, never a failure
@@ -921,6 +829,13 @@ def transcribe():
     except ValueError:
         skip_until = 0.0
     analysis_path, lead, kept = canonical_path, 0.0, None
+    # The player's tempo (quarter notes a minute), when they set one: it tells
+    # tremolo apart from plain repeated sixteenths.
+    try:
+        bpm = float(request.form.get("bpm", "") or 0)
+        bpm = bpm if 30.0 <= bpm <= 320.0 else None
+    except ValueError:
+        bpm = None
     if request.form.get("trim", "1") != "0" or skip_until > 0:
         analysis_path, lead, kept = trim_for_analysis(
             canonical_path, os.path.join(job_dir.name, "trimmed.wav"), skip_until)
@@ -930,7 +845,7 @@ def transcribe():
     engine = "basic-pitch"
     if note_analysis is not None and USE_ANALYSIS:
         try:
-            analysed, hairpins = run_analysis(analysis_path, instrument, min_freq, max_freq)
+            analysed, hairpins = run_analysis(analysis_path, instrument, min_freq, max_freq, bpm)
             for n in analysed:              # back onto the full recording's clock
                 n.start += lead
                 n.end += lead

@@ -978,7 +978,10 @@ function GenerateScreen({ view, audioBlob, filename, instrument, setup, timing, 
       abortRef.current = controller;
       const timeout = setTimeout(() => controller.abort(), TRANSCRIBE_TIMEOUT_MS);
       const hint = setup.bpm === null ? beatTrackerTempo(audioBlob) : Promise.resolve(undefined);
-      transcribeRecording(audioBlob, instrument, filename, { skipUntil: timing?.skipUntil ?? 0, signal: controller.signal })
+      transcribeRecording(audioBlob, instrument, filename, {
+        skipUntil: timing?.skipUntil ?? 0, signal: controller.signal,
+        bpm: setup.bpm !== null ? quarterBpm(setup.bpm, setup.meter ?? DEFAULT_METER) : 0,
+      })
         .then(async ({ job_id, notes: apiNotes, dynamics, recording }: {
           job_id: string; notes: ApiNote[]; duration: number; dynamics?: ApiHairpin[]; recording?: RecordingQuality | null;
         }) => {

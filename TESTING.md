@@ -213,3 +213,44 @@ notes; slow tremolo is sometimes written as repeated notes; auto time signature
 on short phrases (set it on the Tempo screen); a few faint low notes on noisy mics.
 No automatic test can promise every note — have players check with **Hear it**.
 Per-take results: `Claude outputs/guitar-bench-results.txt`.
+
+---
+
+## 1000-take bench: intermediate/advanced guitar (Dec 2026, round 6)
+
+1000 synthetic takes, 8 bars each, in six styles (lead runs, fingerstyle,
+arpeggios, chord melody, harmonics, tremolo), 70-160 bpm, 4/4 3/4 6/8 2/4,
+55,279 notes, ~5¼ hours of audio; techniques mixed in (3,654 hammer-ons, 3,569
+pull-offs, 2,260 harmonics, 1,650 vibrato, 1,470 tremolo). One take in five is
+degraded to sound like a laptop mic. Takes 0-699 were used for tuning; **the
+numbers below are the 300 takes never used for tuning** (takes 700-999), run
+through the server's analysis and the app's own notation code with the tempo set
+as a player would.
+
+| | Round 5 code | Now |
+|---|---|---|
+| Notes found | 91.0% | 92.9% |
+| Notes correct | 91.2% | 92.7% |
+| Takes with every note right | 25 | 47 |
+| Written length right | 86.7% | 93.3% |
+| Vibrato P / R | 63 / 69 | 89 / 84 |
+| Hammer-on P / R | 77 / 33 | 89 / 88 |
+| Pull-off P / R | 73 / 29 | 90 / 86 |
+| Harmonic P / R | 92 / 92 | 91 / 92 |
+| Tremolo P / R | 57 / 90 | 74 / 88 |
+
+The live server matched these numbers on a 40-take spot check (same notes; 92%
+vs 94% lengths), at 0.76 s per 15-25 s take and 207 MB of memory. The earlier
+100-take bench (simpler material) now reads: notes 98.7% found / 95.9% correct,
+69/100 perfect, lengths 92.8%.
+
+**These are not the targets yet.** Targets were ≤0.01% missed notes, ≥99% lengths,
+≥97% harmonics, ≥95% hammer-ons/pull-offs and tremolo. What stands in the way:
+an octave or twelfth played together with the note below it looks almost exactly
+like that note's overtone to the note model; short notes under ringing chords in
+dense fingerstyle are faint in its output; and some "length" differences are a
+notation-style choice (e.g. whether an arpeggio's low note is a separate voice).
+Published guitar transcription systems reach about 87-91% note F1 on real
+recordings, so a 0.01% miss rate is not something any current method can promise.
+
+Per-take results: `Claude outputs/guitar-bench-1000-heldout.txt`.

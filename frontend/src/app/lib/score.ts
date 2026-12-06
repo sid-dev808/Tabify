@@ -676,6 +676,7 @@ function requantize(notes: ScoreEvent[], tempo: Tempo, hairpins: Hairpin[]): Sco
   const api = notes.map(n => ({
     start: n.start, end: n.end, pitch_midi: n.midi, pitch: n.pitch, amplitude: n.amplitude,
     confidence: n.confidence, techniques: n.techniques, ...(n.harmonicFret ? { harmonic_fret: n.harmonicFret } : {}),
+    ...(typeof n.damped === "boolean" ? { damped: n.damped } : {}),
   }));
   const ids = notes.map(n => n.id);
   const strings = notes.map(n => n.string);

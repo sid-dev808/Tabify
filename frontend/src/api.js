@@ -41,6 +41,8 @@ export async function transcribeRecording(audioBlob, instrument, filename = "rec
   if (instrument) formData.append("instrument", instrument);
   // skip the count-in; the server also trims leading/trailing silence
   if (options.skipUntil > 0) formData.append("skip_until", String(Math.round(options.skipUntil * 1000) / 1000));
+  // the player's tempo in quarter notes a minute, if they set one (tells tremolo from repeated sixteenths)
+  if (options.bpm > 0) formData.append("bpm", String(Math.round(options.bpm * 10) / 10));
 
   let response;
   try {
@@ -84,6 +86,21 @@ export async function deleteJob(jobId) {
     });
   } catch {
     /* best effort — the server also expires jobs on its own */
+  }
+}
+
+/** Wake the server as soon as the site opens. On Render's free plan it sleeps
+    after 15 minutes without visitors and takes about a minute to start; firing
+    this on page load means it starts while the visitor signs in, instead of
+    when they press record. Fire-and-forget: failures are ignored. */
+let woken = false;
+export function wakeBackend() {
+  if (woken || !BACKEND_URL) return;
+  woken = true;
+  try {
+    void fetch(`${BACKEND_URL}/api/health`, { method: "GET", cache: "no-store", keepalive: true }).catch(() => {});
+  } catch {
+    /* never block the page */
   }
 }
 

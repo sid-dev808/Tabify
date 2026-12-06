@@ -35,15 +35,25 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 
 import numpy as np
-from basic_pitch import note_creation as _bp_notes
-from basic_pitch.constants import AUDIO_SAMPLE_RATE, FFT_HOP
+import bp_lite as _bp_notes          # basic-pitch's note decoding, vendored
+from bp_lite import AUDIO_SAMPLE_RATE, FFT_HOP
 
 # ─── note detection settings ───
 STRICT_ONSET, STRICT_FRAME = 0.7, 0.4
 LENIENT_ONSET, LENIENT_FRAME = 0.6, 0.3
 MIN_NOTE_FRAMES = int(round(0.080 * AUDIO_SAMPLE_RATE / FFT_HOP))   # 80 ms
 LENIENT_MIN_AMPLITUDE = 0.3
+USE_HEAD_RECOVERY = True
+HEAD_MAX_FRAMES = 12                    # look this far (~140 ms) before a note for its real onset
+HEAD_MIN_ONSET = 0.6
+HEAD_MIN_FRAME = 0.25
+USE_ONSET_PASS = True
+ONSET_PASS_MIN = 0.75                   # an onset this strong is a struck note…
+ONSET_PASS_MIN_FRAME = 0.15             # …if its pitch is heard at all afterwards
+ONSET_PASS_RETRIGGER = 0.10
+ONSET_PASS_ROOT_RESTRIKE = 0.4
 GHOST_RATIO = 0.8                       # an overtone must be this much weaker than its root
+DAMP_NEAR_LEVEL_DB = 30.0               # …starting no more than this below the note's peak
 DAMP_MIN_DROP_DB = 10.0                 # a level fall this steep within 60 ms is a damped note
 OCTAVE_GHOST_MAX_CONF = 0.9             # an unsure note an overtone above a sure one, struck with it…
 OCTAVE_GHOST_ROOT_CONF = 0.95           # …and no longer than it, is the lower note's overtone
@@ -68,20 +78,30 @@ LEGATO_MAX_HF_JUMP_DB_QUIET = 10.0      # when the level doesn't rise at all
 LEGATO_MAX_GAP_RINGING = 0.8          # …or this, if SwiftF0 hears the old pitch to the end
 LEGATO_MAX_GAP = 0.25                   # the old note may end this early if SwiftF0 still hears it
 LEGATO_GHOST_CONF = 0.6                 # sounding notes below this confidence are treated as ghosts
+LEGATO_PICK_LATEST = True
+LEGATO_USE_MODEL = True
+LEGATO_W = (-0.2793, -0.1461, -0.7474, 0.0289, -0.4029, 6.6831, -0.0087)
+LEGATO_B = 2.2824
+LEGATO_MIN_PROB = 0.5
 LEGATO_MAX_INTERVAL = 5                 # semitones reachable without a new pick
 LEGATO_MIN_RINGING = 0.6                # share of SwiftF0 frames voiced just before the new note
 VIBRATO_MIN_EXTENT_CENTS = 20.0         # with vibrato: >= 32; without: <= 12.5 (10th/90th pct)
 VIBRATO_RATE_HZ = (3.5, 9.0)
 VIBRATO_MIN_SECONDS = 0.35
 VIBRATO_MIN_FRAME_CONF = 0.5
+VIBRATO_STOP_AT_NEXT = True
+VIBRATO_NEAR_ONLY = True
+VIBRATO_FRAGMENT_MAX_CONF = 0.9
 VIBRATO_MIN_PERIODIC = 0.5              # share of pitch wobble inside 3.5-9 Hz
 TREMOLO_MAX_IOI = 0.15                  # a chain this fast is tremolo outright
 TREMOLO_MIN_NOTES = 4
 TREMOLO_CHAIN_GAP = 0.06                # same-pitch notes this close form one chain
 TREMOLO_MIN_SECONDS = 0.3
-TREMOLO_LAGS = (5, 12)                  # model frames between picks: 17 Hz .. 7 Hz
+TREMOLO_LAGS = (4, 12)                  # model frames between picks: 21 Hz .. 7 Hz
+PERIODICITY_SLACK = 0.15
 TREMOLO_MIN_SCORE = 0.9                 # onset + flux periodicity, measured on the test sets
 TREMOLO_MIN_SCORE_SINGLE = 1.0
+TREMOLO_MIN_PICKS_PER_BEAT = 5.0       # with a known tempo: faster than sixteenths (4 a beat)
 TREMOLO_MIN_ONSET_SINGLE = 0.45         # onset-activation periodicity a single note needs
 EARLY_PICK_MIN = 0.35                   # onset activation that counts as a hidden first pick
 HARMONIC_MIN_SECONDS = 0.2              # rings at least this long (measured from SwiftF0)
@@ -174,6 +194,88 @@ def _bp_pass(prepared, onset, frame):
     return [(float(times[s]), float(times[e]), int(p), float(a)) for s, e, p, a in events]
 
 
+def _onset_peaks(onsets, b, thresh):
+    """Frames where pitch bin b's onset activation peaks at or above thresh."""
+    x = onsets[:, b]
+    if len(x) < 3:
+        return []
+    m = (x[1:-1] >= thresh) & (x[1:-1] >= x[:-2]) & (x[1:-1] > x[2:])
+    return list(np.nonzero(m)[0] + 1)
+
+
+def recover_heads(notes: List[Note], prepared) -> None:
+    """basic-pitch decodes backwards in time, and every note it keeps blanks out the
+    energy after its start. A note followed soon by another onset at its pitch (a
+    re-pick, tremolo, a wobble of vibrato) is left with a head shorter than the
+    minimum length and thrown away; what remains starts late. When a strong onset
+    peak sits just before a note at its pitch with the note's energy already there,
+    the note really started at that peak (Dec 2026 bench: the largest single cause
+    of missed notes on fast and fingerstyle material)."""
+    frames, onsets = prepared
+    times = _bp_notes.model_frames_to_time(frames.shape[0])
+    for n in notes:
+        b = n.pitch - 21
+        if not 0 <= b < frames.shape[1]:
+            continue
+        f = int(np.searchsorted(times, n.start))
+        lo = max(1, f - HEAD_MAX_FRAMES)
+        peaks = [k for k in _onset_peaks(onsets[lo - 1:f + 1], b, HEAD_MIN_ONSET)]
+        peaks = [k + lo - 1 for k in peaks if k + lo - 1 < f - 1]
+        if not peaks:
+            continue
+        k = peaks[0]
+        if float(np.min(frames[k:f, b])) < HEAD_MIN_FRAME:
+            continue                                    # energy gap: a separate, earlier note
+        if any(m is not n and m.pitch == n.pitch and m.start < n.start and m.end > float(times[k]) for m in notes):
+            continue                                    # that onset already belongs to a note
+        n.start = float(times[k])
+
+
+def onset_pass(notes: List[Note], prepared) -> List[Note]:
+    """Strong onsets no decoded note accounts for. basic-pitch drops a clearly struck
+    note when its sustain is weak (a melody note over a ringing bass, a short note
+    in a fast run): the onset is unmistakable but the frames fade before the minimum
+    length. Each strong, isolated onset peak becomes a note lasting until its energy
+    fades or the next onset at its pitch."""
+    frames, onsets = prepared
+    times = _bp_notes.model_frames_to_time(frames.shape[0])
+    n_frames = frames.shape[0]
+    found: List[Note] = []
+    for b in range(frames.shape[1]):
+        peaks = _onset_peaks(onsets, b, ONSET_PASS_MIN)
+        for j, k in enumerate(peaks):
+            t0 = float(times[k])
+            p = b + 21
+            if any(m.pitch == p and m.start - 0.06 <= t0 <= m.end + ONSET_PASS_RETRIGGER for m in notes + found):
+                continue                                # this onset is a note already, or a re-pick inside it
+            if float(np.mean(frames[k:k + 4, b])) < ONSET_PASS_MIN_FRAME:
+                continue
+            # an overtone of a lower note that is sounding and struck now (a re-pick
+            # lights up its octave too), or the bleed of a stronger neighbouring semitone
+            def explains(m):
+                mb = m.pitch - 21
+                if not (m.start - 0.06 <= t0 <= m.end + 0.03) or not 0 <= mb < frames.shape[1]:
+                    return False
+                if p - m.pitch in OVERTONES:
+                    struck = abs(m.start - t0) <= 0.06 or float(onsets[max(0, k - 2):k + 3, mb].max()) >= ONSET_PASS_ROOT_RESTRIKE
+                    return struck or float(frames[k, mb]) >= float(frames[k, b])
+                if abs(m.pitch - p) <= 2:
+                    return float(frames[k, mb]) >= float(frames[k, b])
+                return False
+            if any(explains(m) for m in notes + found):
+                continue
+            nxt = peaks[j + 1] if j + 1 < len(peaks) else n_frames
+            e, low = k + 1, 0
+            while e < nxt and e < n_frames - 1 and low < 5:
+                low = low + 1 if frames[e, b] < ONSET_PASS_MIN_FRAME else 0
+                e += 1
+            e -= low
+            if e - k < 3:
+                continue
+            found.append(Note(t0, float(times[min(e, n_frames - 1)]), p, float(np.mean(frames[k:e, b])), "onset"))
+    return found
+
+
 def detect_notes(model_output, swift, min_freq=None, max_freq=None) -> List[Note]:
     prepared = _prepare(model_output, min_freq, max_freq)
     notes = [Note(s, e, p, a, "strict") for s, e, p, a in _bp_pass(prepared, STRICT_ONSET, STRICT_FRAME)]
@@ -187,6 +289,11 @@ def detect_notes(model_output, swift, min_freq=None, max_freq=None) -> List[Note
                for n in notes):
             continue                                            # an overtone of a stronger note
         notes.append(Note(s, e, p, a, "lenient"))
+
+    if USE_HEAD_RECOVERY:
+        recover_heads(notes, prepared)
+    if USE_ONSET_PASS:
+        notes += onset_pass(notes, prepared)
 
     if swift is not None:
         from swift_f0 import segment_notes
@@ -265,8 +372,32 @@ def _periodicity(x, lo, hi):
         return 0.0, 0
     a = np.correlate(x, x, "full")[len(x) - 1:]
     a = a / a[0] / (1 - np.arange(len(a)) / len(a))
-    k = lo + int(np.argmax(a[lo:hi + 1]))
+    seg = a[lo:hi + 1]
+    best = float(np.max(seg))
+    # a pattern repeating every L frames also repeats every 2L: take the shortest
+    # lag that fits nearly as well, so fast picking isn't read at half its rate
+    k = lo + int(np.argmax(seg >= best - PERIODICITY_SLACK * abs(best)))
     return float(a[k]), k
+
+
+def _counted_pick_rate(audio, sr, start, end, midi) -> float:
+    """Picks per second, counting attacks in the note's own partials: peaks of its
+    spectral flux at least 35 ms apart and a quarter of the strongest. Counting sees
+    every pick even when basic-pitch splits fast tremolo only at every other one."""
+    flux = _partial_flux(audio, sr, start, end, midi)
+    if len(flux) < 6:
+        return 0.0
+    fps = AUDIO_SAMPLE_RATE / FFT_HOP
+    top = float(np.max(flux))
+    if top <= 0:
+        return 0.0
+    peaks, last = [], -10
+    for i in range(1, len(flux) - 1):
+        if flux[i] >= 0.25 * top and flux[i] >= flux[i - 1] and flux[i] > flux[i + 1] and i - last >= 3:
+            peaks.append(i); last = i
+    if len(peaks) < 3:
+        return 0.0
+    return (len(peaks) - 1) / ((peaks[-1] - peaks[0]) / fps)
 
 
 def _partial_flux(audio, sr, start, end, midi):
@@ -318,7 +449,8 @@ def _earlier_pick(model_output, start, midi, before):
     return start
 
 
-def collapse_tremolo(notes: List[Note], model_output=None, audio=None, sr=None, swift=None) -> List[Note]:
+def collapse_tremolo(notes: List[Note], model_output=None, audio=None, sr=None, swift=None,
+                     bpm: Optional[float] = None) -> List[Note]:
     """Rapid repeated picks of one pitch become a single note marked tremolo.
 
     Candidates are chains of back-to-back notes at one pitch (the model re-triggering).
@@ -341,6 +473,7 @@ def collapse_tremolo(notes: List[Note], model_output=None, audio=None, sr=None, 
                 chain.append(m)
         start, end = chain[0].start, max(c.end for c in chain)
         is_trem, rate = False, None
+        measured_picks = 0.0
         if end - start >= TREMOLO_MIN_SECONDS:
             iois = np.diff([c.start for c in chain])
             if len(chain) >= TREMOLO_MIN_NOTES and float(np.median(iois)) <= TREMOLO_MAX_IOI:
@@ -348,6 +481,7 @@ def collapse_tremolo(notes: List[Note], model_output=None, audio=None, sr=None, 
             # vibrato also makes the spectrum pulse; a single bent note is not tremolo
             if audio is not None and (len(chain) >= 2 or not _has_vibrato(_vibrato_of(n, swift))):
                 score, picks, onset_part = tremolo_score(model_output, audio, sr, start, end, n.pitch)
+                measured_picks = picks
                 # A single long note needs stronger evidence than a chain the model
                 # already split: the model must itself hear regular re-picks. A plain
                 # decaying note can make the spectral flux look periodic on its own
@@ -358,16 +492,40 @@ def collapse_tremolo(notes: List[Note], model_output=None, audio=None, sr=None, 
                 short_ok = score >= TREMOLO_MIN_SCORE and onset_part >= TREMOLO_MIN_ONSET_SINGLE
                 if (score >= TREMOLO_MIN_SCORE) if len(chain) >= 4 else short_ok if len(chain) >= 2 else single_ok:
                     is_trem, rate = True, picks or rate
+        if is_trem and bpm:
+            # the fastest rate heard: the model often skips picks, so the gaps between
+            # the notes it did split can read slower than the playing
+            fastest = max(rate or 0.0, measured_picks if audio is not None else 0.0,
+                          _counted_pick_rate(audio, sr, start, end, n.pitch) if audio is not None else 0.0)
+            if fastest and fastest < TREMOLO_MIN_PICKS_PER_BEAT * bpm / 60.0:
+                is_trem = False     # no faster than sixteenths at the player's tempo: written as notes
         if is_trem:
             start = _earlier_pick(model_output, start, n.pitch, out)
             for c in chain:
                 used.add(id(c))
-            out.append(Note(start, end, n.pitch, float(max(c.amplitude for c in chain)), chain[0].source,
-                            confidence=float(max(c.confidence for c in chain)),
-                            techniques=["tremolo"], tremolo_rate=round(rate, 1) if rate else None))
+            t = Note(start, end, n.pitch, float(max(c.amplitude for c in chain)), chain[0].source,
+                     confidence=float(max(c.confidence for c in chain)),
+                     techniques=["tremolo"], tremolo_rate=round(rate, 1) if rate else None)
+            t._chain = len(chain)
+            out.append(t)
         else:
             used.add(id(n))
             out.append(n)
+    # A note the model heard as one unbroken note, under or over another note that
+    # really is re-picked, only picks up that note's picks through shared partials
+    # (classical tremolo: the bass is plucked once under a trembling melody).
+    trem = [n for n in out if "tremolo" in n.techniques]
+    for a in trem:
+        if getattr(a, "_chain", 2) != 1:
+            continue
+        for b in trem:
+            if b is a or getattr(b, "_chain", 1) < 2 or abs(b.pitch - a.pitch) < 5:
+                continue
+            overlap = min(a.end, b.end) - max(a.start, b.start)
+            if overlap >= 0.5 * (a.end - a.start):
+                a.techniques.remove("tremolo")
+                a.tremolo_rate = None
+                break
     out.sort(key=lambda n: (n.start, n.pitch))
     return out
 
@@ -396,6 +554,18 @@ def _attack_hf_jump_db(audio, sr, t: float) -> float:
     return 10 * math.log10(hf(a) / hf(b))
 
 
+def legato_probability(jump_db, hf_db, up, gap, interval) -> float:
+    """How likely the new note was not picked: a logistic model of the level jump,
+    the pick click above 2 kHz, direction, how the old note ended and the interval.
+    Fitted on the Dec 2026 1000-take bench (tuning half): 87% precision, 96% recall
+    on held-out pairs, against 81% / 93% for the earlier hand-set thresholds."""
+    j = min(max(jump_db, -20.0), 40.0)
+    h = min(max(hf_db, -30.0), 60.0)
+    x = (LEGATO_W[0] * j + LEGATO_W[1] * h + LEGATO_W[2] * max(j, 0.0) + LEGATO_W[3] * max(h, 0.0)
+         + LEGATO_W[4] * float(up) + LEGATO_W[5] * min(max(gap, -0.5), 0.5) + LEGATO_W[6] * interval + LEGATO_B)
+    return 1.0 / (1.0 + math.exp(-x))
+
+
 def detect_legato(notes: List[Note], swift, audio=None, sr=None) -> None:
     """Hammer-on / pull-off: the pitch changes but the string is not picked again.
 
@@ -416,10 +586,26 @@ def detect_legato(notes: List[Note], swift, audio=None, sr=None) -> None:
         def ghost(m):
             return m.confidence < LEGATO_GHOST_CONF or any(abs(m.pitch - c.pitch) in OVERTONES for c in [n2] + cands)
         cands = [m for m in cands if not ghost(m)] or cands
-        if len(cands) != 1:
+        if not cands:
             continue
-        n1 = cands[0]
-        others = [m for m in notes if m is not n2 and m is not n1 and m.start <= n2.start <= m.end and not ghost(m)]
+        if LEGATO_PICK_LATEST:
+            # in a fast run several earlier notes are still ringing: the slur comes
+            # from the one played just before, provided nothing else was struck in
+            # between (Dec 2026 bench: requiring a single candidate lost ~45% of
+            # real hammer-ons / pull-offs)
+            n1 = max(cands, key=lambda m: m.start)
+            between = [m for m in notes if m is not n1 and m is not n2 and n1.start + 0.04 < m.start < n2.start - 0.04
+                       and not ghost(m)]
+            if between:
+                continue
+            # struck together with the new note means a chord, which is picked;
+            # notes merely ringing on from before don't matter
+            others = [m for m in notes if m is not n2 and m is not n1 and abs(m.start - n2.start) <= 0.04 and not ghost(m)]
+        else:
+            if len(cands) != 1:
+                continue
+            n1 = cands[0]
+            others = [m for m in notes if m is not n2 and m is not n1 and m.start <= n2.start <= m.end and not ghost(m)]
         if others:
             continue                                    # needs a single-line context
         if n1.end < n2.start - 0.08 and _string_rings_at(swift, n2.start, n1.pitch) < LEGATO_MIN_RINGING:
@@ -435,6 +621,8 @@ def detect_legato(notes: List[Note], swift, audio=None, sr=None) -> None:
         # A pull-off plucks the string a little, so it may be somewhat louder.
         if audio is None:
             ok = jump <= (HAMMER_MAX_JUMP_DB if up else PULL_MAX_JUMP_DB)
+        elif LEGATO_USE_MODEL:
+            ok = legato_probability(jump, hf, up, n2.start - n1.end, abs(n2.pitch - n1.pitch)) >= LEGATO_MIN_PROB
         else:
             ok = (jump <= LEGATO_MAX_JUMP_DB and hf <= LEGATO_MAX_HF_JUMP_DB) or (
                 jump <= HAMMER_MAX_JUMP_DB and hf <= LEGATO_MAX_HF_JUMP_DB_QUIET)
@@ -465,10 +653,18 @@ def _vibrato_of(n: Note, swift, until: Optional[float] = None):
     if swift is None:
         return None
     end = max(n.end, _sounding_end(n, swift, until)) if until is not None else n.end
+    if VIBRATO_STOP_AT_NEXT and until is not None and until < end:
+        # once another note starts, SwiftF0 (one pitch at a time) may hop between
+        # the two, which looks like a wobble: measure only up to the next note
+        end = until
     if end - n.start < VIBRATO_MIN_SECONDS:
         return None
     sel = ((swift.timestamps >= n.start + 0.08) & (swift.timestamps < end - 0.03)
            & (swift.confidence > VIBRATO_MIN_FRAME_CONF) & (swift.pitch_hz > 0))
+    if VIBRATO_STOP_AT_NEXT:
+        # frames a semitone or more away are another note, not the bend of this one
+        near = np.abs(69 + 12 * np.log2(np.maximum(swift.pitch_hz, 1e-6) / 440.0) - n.pitch) < 1.0
+        sel &= near
     if sel.sum() < 16:
         return None
     t = swift.timestamps[sel]
@@ -494,14 +690,37 @@ def _has_vibrato(v) -> bool:
 
 def detect_vibrato(notes: List[Note], swift) -> None:
     """Regular pitch wobble of 3.5-9 Hz and at least 20 cents, from the SwiftF0 pitch curve."""
-    starts = sorted(m.start for m in notes)
     for n in notes:
-        later = [t for t in starts if t > n.start + 0.05]
+        # the next note that could pull SwiftF0 away: one within a fourth (a bass or
+        # chord note far below is filtered out frame by frame instead)
+        # (a semitone either side doesn't count: a wide vibrato makes the model
+        # report short notes there, which are the wobble itself)
+        later = sorted(m.start for m in notes if m.start > n.start + 0.05
+                       and (not VIBRATO_NEAR_ONLY or abs(m.pitch - n.pitch) <= 5)
+                       and abs(m.pitch - n.pitch) != 1)
         v = _vibrato_of(n, swift, until=later[0] if later else float("inf"))
         if _has_vibrato(v):
             n.techniques.append("vibrato")
             n.vibrato_rate = round(v[2], 1)
             n.vibrato_cents = round(v[0])
+
+
+def drop_vibrato_fragments(notes: List[Note], swift) -> List[Note]:
+    """Short, unsure notes a semitone from a note with vibrato, inside it, are the
+    wobble heard as separate notes. The vibrato note is extended over them."""
+    vib = [n for n in notes if "vibrato" in n.techniques]
+    if not vib:
+        return notes
+    keep = []
+    for m in notes:
+        host = next((n for n in vib if n is not m and abs(n.pitch - m.pitch) == 1
+                     and n.start + 0.05 < m.start and m.end <= max(n.end, _sounding_end(n, swift, float("inf"))) + 0.05
+                     and m.confidence < VIBRATO_FRAGMENT_MAX_CONF), None)
+        if host is None:
+            keep.append(m)
+        else:
+            host.end = max(host.end, m.end)
+    return keep
 
 
 def _harmonic_spectrum(audio, sr, start, end, midi):
@@ -728,8 +947,20 @@ def mark_damped(notes: List[Note], audio, sr) -> None:
         a, b = max(0, int((n.end - 0.12) / 0.01)), min(len(env) - 6, int(until / 0.01) - 6)
         if b <= a:
             continue
-        drop = float(np.max(env[a:b] - env[a + 6:b + 6]))
-        n.damped = drop >= DAMP_MIN_DROP_DB
+        drops = env[a:b] - env[a + 6:b + 6]
+        n.damped = float(np.max(drops)) >= DAMP_MIN_DROP_DB
+        if n.damped:
+            # the note lasted until the player stopped it, whatever basic-pitch's end
+            # says (it often stops hearing a note well before): the FIRST steep fall
+            # from near the note's own level. (The largest fall is usually later —
+            # the faint tail sliding into silence — and measured 110-160 ms late.)
+            i0 = max(0, int(n.start / 0.01))
+            level = float(np.max(env[i0:max(i0 + 1, a + 1)])) if a > i0 else float(env[a])
+            ok = np.nonzero((drops >= DAMP_MIN_DROP_DB) & (env[a:b] >= level - DAMP_NEAR_LEVEL_DB))[0]
+            k = int(ok[0]) if len(ok) else int(np.argmax(drops))
+            stop = (a + k + 1) * 0.01
+            if stop > n.start + 0.05:
+                n.end = stop
 
 
 def drop_octave_ghosts(notes: List[Note]) -> List[Note]:
@@ -745,15 +976,18 @@ def drop_octave_ghosts(notes: List[Note]) -> List[Note]:
     return [n for n in notes if not ghost(n)]
 
 
-def analyse(model_output, swift, audio, sr, instrument, min_freq=None, max_freq=None) -> List[Note]:
+def analyse(model_output, swift, audio, sr, instrument, min_freq=None, max_freq=None,
+            bpm: Optional[float] = None) -> List[Note]:
+    """`bpm`: the player's tempo in quarter notes per minute, when they set one."""
     notes = detect_notes(model_output, swift, min_freq, max_freq)
     score_confidence(notes, swift)          # without SwiftF0 it falls back to the other cues
     notes = drop_octave_ghosts(notes)
     notes = fit_to_instrument(notes, model_output, instrument)
-    notes = collapse_tremolo(notes, model_output, audio, sr, swift)
+    notes = collapse_tremolo(notes, model_output, audio, sr, swift, bpm)
     if swift is not None:
         detect_legato(notes, swift, audio, sr)
         detect_vibrato(notes, swift)
+        notes = drop_vibrato_fragments(notes, swift)
     detect_harmonics(notes, audio, sr, instrument, swift)
     mark_damped(notes, audio, sr)
     return notes

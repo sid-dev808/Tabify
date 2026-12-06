@@ -343,6 +343,9 @@ export interface ScoreEvent {
   string?: number;
   /** Event id of the note a hammer-on / pull-off slurs from, when known. */
   legatoFrom?: number;
+  /** From the server: the player stopped this note (a rest follows). Kept so a
+      rebuild (playability fixes, edits) writes the same lengths. */
+  damped?: boolean;
   /** Beats the note keeps sounding past its bar line, written as tied notes
       in the following bar(s). `beats` is the part inside its own bar. */
   tie?: number;
@@ -399,8 +402,14 @@ export function quantizeNotes(apiNotes: ApiNote[], tempo: Tempo): ScoreEvent[] {
     const fill = typeof n.damped === "boolean" ? !n.damped : sounding >= FILL_MIN_SHARE * gap;
     // A bass note ringing under higher notes (all a fifth or more above it) is its
     // own voice and keeps its length; otherwise a note lasts until the next one.
+    // A real bass voice is held until the next bass note (within half a beat);
+    // a low note of an arpeggio left to ring just fades somewhere in between and
+    // is written as part of the line.
     const nextNotes = next === undefined ? [] : sorted.filter((_, j) => Math.abs(onsets[j] - next) < 1e-6);
-    const bassVoice = sounding > gap && nextNotes.length > 0 && nextNotes.every(m => m.pitch_midi - n.pitch_midi >= 7);
+    const nextLow = sorted.find((m, j) => onsets[j] > startBeats + 1e-6 && m.pitch_midi - n.pitch_midi < 7);
+    const heldToNextLow = !nextLow || Math.abs(n.end - nextLow.start) * beatsPerSecond <= 0.5;
+    const bassVoice = sounding > gap && nextNotes.length > 0 && nextNotes.every(m => m.pitch_midi - n.pitch_midi >= 7)
+      && heldToNextLow;
     const rawDuration = gap <= fillLimit + 1e-6 && fill && !bassVoice ? gap : sounding;
     const measure = Math.floor(startBeats / bar + 1e-9);
     const beat = startBeats - measure * bar;
@@ -425,6 +434,7 @@ export function quantizeNotes(apiNotes: ApiNote[], tempo: Tempo): ScoreEvent[] {
       amplitude: n.amplitude ?? 0.7,
       techniques: cleanTechniques(n.techniques),
       ...(n.harmonic_fret ? { harmonicFret: n.harmonic_fret } : {}),
+      ...(typeof n.damped === "boolean" ? { damped: n.damped } : {}),
     });
   }
 

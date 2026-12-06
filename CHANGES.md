@@ -1,3 +1,53 @@
+# Changes — Dec 2026 (6): guitar accuracy on harder music, faster server, smaller uploads
+
+### A. Guitar accuracy — tested on 1000 intermediate/advanced takes
+Measured on 300 takes held back from tuning (details: `backend/TRANSCRIPTION.md`,
+`TESTING.md`):
+
+| | Before | Now |
+|---|---|---|
+| Missed notes | 9.0% | 7.1% |
+| Takes with every note right | 25 / 300 | 47 / 300 |
+| Note lengths written right | 86.7% | 93.3% |
+| Hammer-ons / pull-offs found | 33% / 29% | 88% / 86% |
+| Vibrato marked correctly (precision) | 63% | 89% |
+| Harmonics found | 92% | 92% |
+| Tremolo found / correct | 90% / 57% | 88% / 74% |
+
+- Notes cut off or missed by the note model's decoder are recovered from its
+  onset signal (fast runs, re-picked notes, melody over a ringing bass).
+- Hammer-ons and pull-offs are found inside fast runs, and judged by a small
+  fitted model of how the note started.
+- Vibrato is no longer reported on ringing arpeggio and fingerstyle notes, and the
+  wobble of a wide vibrato no longer shows up as extra notes.
+- Tremolo: when you set a tempo, the app sends it, and repeated sixteenth notes are
+  written as notes rather than tremolo; fast tremolo is measured at its real speed.
+- Note lengths: a note you stop is measured to where you stopped it; a rebuild of
+  the score (e.g. after a playability fix) no longer forgets which notes were
+  stopped; a ringing low note in an arpeggio is part of the line, while a bass held
+  until the next bass note is its own voice.
+
+### B. Faster server start (approved items 1, 3 and 4)
+- **Wake-up on page load**: the site pings the server as soon as it opens, so on
+  Render's free plan it starts while you sign in rather than when you press record.
+- **basic-pitch no longer installed**: the model and the parts of its code Tabify
+  uses are now in `backend/bp_lite.py` and `backend/models/nmp.onnx` (Apache-2.0,
+  credited). Same results bit for bit; start-up imports 2.5 s → 0.26 s locally
+  (roughly ten times that on Render's free CPU); dependencies ~2.3 GB → ~0.5 GB, so
+  builds are faster too. `librosa` and `mir_eval` are dropped from requirements.
+- **Smaller uploads**: recordings are sent as lossless FLAC (a small encoder in
+  `recorder.ts`) — typically a quarter to two-thirds of the WAV size, identical
+  samples. WAV is kept in the rare case FLAC would be bigger.
+
+### Files
+Frontend: `src/api.js`, `src/main.tsx`, `src/app/App.tsx`, `src/app/lib/recorder.ts`,
+`src/app/lib/rhythm.ts`, `src/app/lib/score.ts`, `ATTRIBUTIONS.md`.
+Backend: `app.py`, `transcription.py`, `requirements.txt`, `TRANSCRIPTION.md`, new
+`bp_lite.py`, new `models/nmp.onnx`, `models/basic-pitch.LICENSE`,
+`models/basic-pitch.NOTICE`.
+
+---
+
 # Changes — Dec 2026 (5): engraved notation, guitar accuracy, "not ready yet"
 
 ### A. Standard notation and TAB, engraved properly

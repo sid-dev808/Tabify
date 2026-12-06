@@ -11,6 +11,66 @@ To turn it off entirely, set `TABIFY_LEGACY_TRANSCRIPTION=1` on Render.
 
 ---
 
+## Dec 2026 (round 6): the 1000-take bench
+
+A harder test set: 1000 synthetic takes of intermediate-to-advanced material
+(8 bars each; lead runs with sixteenths and leaps, fingerstyle bass + melody,
+ringing arpeggios, chord melody, harmonic passages, tremolo over bass; tempo
+70-160; four metres; detuning, brightness and timing varied; 1 in 5 degraded to a
+laptop mic; rests). 55,279 notes. Settings were tuned on takes 0-699 and the
+results below are on takes 700-999, which tuning never looked at.
+
+| Held-out 300 takes | Before (round 5) | Now |
+|---|---|---|
+| Notes found (recall) | 91.0% | 92.9% |
+| Notes correct (precision) | 91.2% | 92.7% |
+| Takes with every note right | 25 | 47 |
+| Written length right | 86.7% | 93.3% |
+| Vibrato P / R | 63 / 69 | 89 / 84 |
+| Hammer-on P / R | 77 / 33 | 89 / 88 |
+| Pull-off P / R | 73 / 29 | 90 / 86 |
+| Harmonic P / R | 92 / 92 | 91 / 92 |
+| Tremolo P / R | 57 / 90 | 74 / 88 |
+
+What changed, in pipeline order:
+
+- **basic-pitch vendored** (`bp_lite.py`, Apache-2.0, model in `models/`): the
+  package is no longer installed. Outputs are bit-identical (checked on the
+  bench); server start-up imports fell from 2.5 s to 0.26 s and the install from
+  ~2.3 GB to ~0.5 GB.
+- **Head recovery** (`recover_heads`): basic-pitch decodes backwards in time, so a
+  note followed quickly by another onset at its pitch lost its head and started
+  late. A strong onset peak just before a note, with the note's energy already
+  present, is now its start.
+- **Onset pass** (`onset_pass`): strong onset peaks (≥ 0.75) that no note accounts
+  for become notes, unless they are an overtone of a lower note that is struck at
+  that moment, the bleed of a stronger neighbouring semitone, or a re-pick inside
+  a note already found.
+- **Hammer-on / pull-off**: the slur comes from the note played just before (in a
+  fast run several earlier notes still ring, and requiring a single candidate
+  lost ~45% of real slurs); only notes struck at the same moment make it a chord;
+  the "was it picked?" test is a small logistic model of level jump, pick click,
+  direction, gap and interval (`legato_probability`).
+- **Vibrato**: measured only up to the next note within a fourth (other pitches
+  are filtered frame by frame), so SwiftF0 hopping between two ringing notes no
+  longer looks like a wobble; short unsure notes a semitone from a vibrato note,
+  inside it, are dropped as the wobble itself (`drop_vibrato_fragments`).
+- **Tremolo**: with the player's tempo (the app now sends `bpm`), picking no
+  faster than sixteenths is written as notes; the pick rate is the fastest of the
+  chain rate, the periodicity rate (now up to 21 Hz, shortest matching lag) and a
+  direct count of attacks in the note's partials; a single unsplit note under or
+  over a real tremolo is not tremolo (classical tremolo's bass).
+- **Damped notes** end where the level first falls steeply from near the note's
+  own level (the largest fall is the tail sliding into silence, 110-160 ms late).
+
+Not solved: an octave or twelfth struck together with its root is often
+indistinguishable from that note's overtone in the model's output (41,000
+candidates of this shape on the tuning set, 1,355 real; the best classifier tried
+recovers ~20% at acceptable precision). This, missed notes under ringing chords
+and short notes in dense fingerstyle are most of the remaining 7% of missed notes.
+
+---
+
 ## Results
 
 These were measured on 31 labelled guitar takes (612 notes) in two versions:
