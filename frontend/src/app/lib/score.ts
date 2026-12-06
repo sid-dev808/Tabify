@@ -5,27 +5,39 @@
    editor and the saved-project viewer all agree on one representation. */
 
 import {
-  BEATS_PER_MEASURE, UNSURE_BELOW, addRests, cleanTechniques, estimateTempo, measureCountOf,
-  quantizeNotes,
-  type ApiNote, type Glyph, type ScoreEvent, type Technique, type Tempo,
+  BEATS_PER_MEASURE, DEFAULT_METER, UNSURE_BELOW, addRests, barBeats, cleanTechniques, detectMeter,
+  estimateTempo, fixedTempo, groupBeats, measureCountOf, meterOf, quantizeNotes, skipEmptyBars,
+  type ApiNote, type Glyph, type Meter, type ScoreEvent, type Technique, type Tempo,
 } from "./rhythm";
 
-export type { ApiNote, Glyph, ScoreEvent, Technique, Tempo } from "./rhythm";
-export { BEATS_PER_MEASURE, TECHNIQUES, UNSURE_BELOW } from "./rhythm";
+export type { ApiNote, Glyph, Meter, ScoreEvent, Technique, Tempo } from "./rhythm";
+import { detectKey, type HarmonySettings } from "./harmony";
+import { BarAccidentals, keyFifths, spell } from "./engrave";
+export {
+  BEATS_PER_MEASURE, DEFAULT_METER, METERS, TECHNIQUES, UNSURE_BELOW, barBeats, meterLabel, meterOf,
+  parseMeter, pulseBeats, pulseBpm, pulsesPerBar, quarterBpm, isStrongPulse,
+} from "./rhythm";
 
 /* ─── PAGE GEOMETRY ─── */
 export const MEASURES_PER_SYSTEM = 4;
-export const CONTENT_X0 = 102;          // right of the clef and time signature
+export const CONTENT_X0 = 124;          // right of the clef, key and time signature
 export const CONTENT_X1 = 678;
 export const MEASURE_W = (CONTENT_X1 - CONTENT_X0) / MEASURES_PER_SYSTEM;
-const MEASURE_PAD = 11;                 // keeps beat 1 off the bar line
+export const MEASURE_PAD = 16;          // keeps beat 1 (and its accidental) off the bar line
 
-export const FIRST_STAFF_Y = 78;
-export const STAFF_SPACING = 122;
-export const FIRST_TAB_Y = 90;
-export const TAB_SPACING = 130;
+export const FIRST_STAFF_Y = 86;
+export const STAFF_SPACING = 150;            // room for chord symbols above each staff
+export const FIRST_TAB_Y = 98;
+export const TAB_SPACING = 142;
 
 export function staffTop(system: number) { return FIRST_STAFF_Y + system * STAFF_SPACING; }
+
+/* Piano grand staff: a treble staff and a bass staff per system, joined by a
+   brace line. Middle C and up go on the treble staff, the rest on the bass. */
+export const GRAND_SPACING = 236;
+export const BASS_STAFF_GAP = 92;        // treble top → bass top
+export const GRAND_SPLIT = 60;           // middle C
+export function grandTop(system: number) { return FIRST_STAFF_Y + system * GRAND_SPACING; }
 export function tabTop(system: number)   { return FIRST_TAB_Y + system * TAB_SPACING; }
 export function measureX(measureInSystem: number) { return CONTENT_X0 + measureInSystem * MEASURE_W; }
 
@@ -36,6 +48,7 @@ export function measureX(measureInSystem: number) { return CONTENT_X0 + measureI
 const CHROMA = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const LETTER_STEP: Record<string, number> = { C: 0, D: 1, E: 2, F: 3, G: 4, A: 5, B: 6 };
 const E4_DIATONIC = 4 * 7 + LETTER_STEP.E;
+const G2_DIATONIC = 2 * 7 + LETTER_STEP.G;
 
 export function midiToPitchLabel(midi: number) {
   const m = Math.round(midi);
@@ -47,6 +60,23 @@ export function midiToStaffY(midi: number) {
   const letter = CHROMA[((m % 12) + 12) % 12][0];
   const diatonic = (Math.floor(m / 12) - 1) * 7 + LETTER_STEP[letter];
   return Math.max(-42, Math.min(90, 48 - 6 * (diatonic - E4_DIATONIC)));
+}
+
+/** y of a pitch on a bass staff (0 = top line A3, 48 = bottom line G2). */
+export function midiToBassY(midi: number) {
+  const m = Math.round(midi);
+  const letter = CHROMA[((m % 12) + 12) % 12][0];
+  const diatonic = (Math.floor(m / 12) - 1) * 7 + LETTER_STEP[letter];
+  return Math.max(-42, Math.min(90, 48 - 6 * (diatonic - G2_DIATONIC)));
+}
+
+/** The natural pitch for a height on a bass staff. */
+export function bassStaffYToMidi(yFromTop: number) {
+  const steps = Math.round((48 - yFromTop) / 6);
+  const diatonic = G2_DIATONIC + steps;
+  const octave = Math.floor(diatonic / 7);
+  const letter = ["C", "D", "E", "F", "G", "A", "B"][((diatonic % 7) + 7) % 7];
+  return (octave + 1) * 12 + CHROMA.indexOf(letter);
 }
 
 export function isSharp(midi: number) {
@@ -89,6 +119,86 @@ export interface Score {
   hairpins: Hairpin[];
   /** How good the take was as a recording (fresh transcriptions only). */
   recording?: RecordingQuality;
+  /** Chord-suggestion settings: shown or not, labels, key and the user's chords. */
+  harmony?: HarmonySettings;
+  /** Horizontal spacing inside each bar: [beat, fraction] knots. */
+  spacing?: Record<number, Knots>;
+  /** Each bar's left edge and width on its line. */
+  bars?: Record<number, [number, number]>;
+}
+
+/* ─── HORIZONTAL SPACING ───
+   Engravers don't space notes in proportion to time: a sixteenth gets less room
+   than a quarter, but nowhere near a quarter as much. Each note's share of the
+   bar grows with the logarithm of its length (as in Gould's "Behind Bars"), so
+   runs of short notes stay readable and long notes don't leave holes. */
+export type Knots = [number, number][];           // [beat, fraction of the bar's usable width]
+const spaceFor = (beats: number) => 1 + 0.7 * Math.log2(Math.max(beats, 0.25) / 0.25);
+
+function measureKnots(onsets: number[], bar: number, extra: Map<number, number> = new Map()): { knots: Knots; weight: number } {
+  const pts = [...new Set([0, ...onsets.filter(b => b >= 0 && b < bar - 1e-6).map(b => Math.round(b / 0.25) * 0.25)])].sort((a, b) => a - b);
+  // a note with an accidental needs room in front of it (taken from the gap before);
+  // a dotted note needs room after it
+  const widths = pts.map((b, i) => spaceFor((pts[i + 1] ?? bar) - b) + (extra.get(pts[i + 1] ?? -1) ?? 0) + (extra.get(-1 - b) ?? 0));
+  const total = widths.reduce((a, b) => a + b, 0);
+  const knots: Knots = [];
+  let x = 0;
+  pts.forEach((b, i) => { knots.push([b, x / total]); x += widths[i]; });
+  knots.push([bar, 1]);
+  return { knots, weight: total + (extra.get(0) ?? 0) };
+}
+
+/* Bars on a line share its width by how much they hold: a bar of sixteenths
+   gets more room than a bar with one whole note (but every bar a minimum). */
+const MIN_BAR_WEIGHT = 5;
+export function barsFor(measures: number, weights: Record<number, number>): Record<number, [number, number]> {
+  const out: Record<number, [number, number]> = {};
+  const full = CONTENT_X1 - CONTENT_X0;
+  for (let sys = 0; sys * MEASURES_PER_SYSTEM < measures; sys++) {
+    const ms = Array.from({ length: Math.min(MEASURES_PER_SYSTEM, measures - sys * MEASURES_PER_SYSTEM) }, (_, i) => sys * MEASURES_PER_SYSTEM + i);
+    const w = ms.map(m => Math.max(MIN_BAR_WEIGHT, weights[m] ?? MIN_BAR_WEIGHT));
+    // a short last line keeps normal-size bars instead of stretching across the page
+    const avg = w.reduce((a, b) => a + b, 0) / w.length;
+    const total = w.reduce((a, b) => a + b, 0) + avg * (MEASURES_PER_SYSTEM - ms.length);
+    let x = CONTENT_X0;
+    ms.forEach((m, i) => { const width = (w[i] / total) * full; out[m] = [x, width]; x += width; });
+  }
+  return out;
+}
+
+type Placed = Pick<Score, "spacing" | "bars" | "tempo">;
+/** Left edge and width of a bar on its line. */
+export function barLeft(score: Pick<Score, "bars">, measure: number) {
+  return score.bars?.[measure]?.[0] ?? measureX(measure % MEASURES_PER_SYSTEM);
+}
+export function barWidth(score: Pick<Score, "bars">, measure: number) {
+  return score.bars?.[measure]?.[1] ?? MEASURE_W;
+}
+
+function knotFrac(knots: Knots | undefined, beat: number, bar: number) {
+  if (!knots || knots.length < 2) return beat / bar;
+  for (let i = 0; i < knots.length - 1; i++) {
+    const [b0, f0] = knots[i], [b1, f1] = knots[i + 1];
+    if (beat <= b1 + 1e-9) return f0 + ((beat - b0) / Math.max(1e-9, b1 - b0)) * (f1 - f0);
+  }
+  return 1;
+}
+
+/** Page x of a beat in a bar (absolute, inside its system). */
+export function beatToX(score: Placed, measure: number, beat: number) {
+  const bar = barBeats(meterOf(score.tempo));
+  const usable = barWidth(score, measure) - MEASURE_PAD * 2;
+  return barLeft(score, measure) + MEASURE_PAD + knotFrac(score.spacing?.[measure], Math.min(beat, bar), bar) * usable;
+}
+
+/** Beat in a bar for a fraction of its usable width. */
+function fracToBeat(knots: Knots | undefined, frac: number, bar: number) {
+  if (!knots || knots.length < 2) return frac * bar;
+  for (let i = 0; i < knots.length - 1; i++) {
+    const [b0, f0] = knots[i], [b1, f1] = knots[i + 1];
+    if (frac <= f1) return b0 + ((frac - f0) / Math.max(1e-9, f1 - f0)) * (b1 - b0);
+  }
+  return bar;
 }
 
 export interface RecordingQuality {
@@ -103,17 +213,16 @@ export const EMPTY_SCORE: Score = {
   measures: 1, systems: 1, noteCount: 0, hairpins: [],
 };
 
-function place(event: ScoreEvent): LaidOutEvent {
+function place(event: ScoreEvent, bar: number, spacing?: Record<number, Knots>, bars?: Record<number, [number, number]>): LaidOutEvent {
   const sys = Math.floor(event.measure / MEASURES_PER_SYSTEM);
-  const inSystem = event.measure % MEASURES_PER_SYSTEM;
-  const usable = MEASURE_W - MEASURE_PAD * 2;
+  const left = barLeft({ bars }, event.measure), width = barWidth({ bars }, event.measure);
 
   // A rest covering the whole bar is centred in it, the way it is engraved,
   // rather than sitting on beat one like an ordinary event.
-  const wholeBarRest = event.kind === "rest" && event.beats >= BEATS_PER_MEASURE;
+  const wholeBarRest = event.kind === "rest" && event.beats >= bar;
   const x = wholeBarRest
-    ? measureX(inSystem) + MEASURE_W / 2
-    : measureX(inSystem) + MEASURE_PAD + (event.beat / BEATS_PER_MEASURE) * usable;
+    ? left + width / 2
+    : left + MEASURE_PAD + knotFrac(spacing?.[event.measure], event.beat, bar) * (width - MEASURE_PAD * 2);
 
   return {
     ...event,
@@ -124,16 +233,64 @@ function place(event: ScoreEvent): LaidOutEvent {
   };
 }
 
+/** Spacing knots and natural widths for every bar, from where its notes, rests
+    and tied-over notes start. */
+export function spacingFor(events: ScoreEvent[], meter: Meter = DEFAULT_METER): { knots: Record<number, Knots>; weights: Record<number, number> } {
+  const bar = barBeats(meter);
+  const onsets = new Map<number, number[]>();
+  const add = (m: number, b: number) => (onsets.get(m) ?? onsets.set(m, []).get(m)!).push(b);
+  // which onsets will carry an accidental (or a dot): they get extra room
+  const notes = events.filter(e => e.kind === "note");
+  const key = notes.length ? detectKey(notes as LaidOutEvent[]).key : null;
+  const fifths = keyFifths(key);
+  const extra = new Map<number, Map<number, number>>();
+  const bump = (m: number, k: number, v: number) => {
+    const row = extra.get(m) ?? extra.set(m, new Map()).get(m)!;
+    row.set(k, Math.max(row.get(k) ?? 0, v));
+  };
+  const byMeasure = new Map<number, ScoreEvent[]>();
+  for (const e of notes) (byMeasure.get(e.measure) ?? byMeasure.set(e.measure, []).get(e.measure)!).push(e);
+  for (const [m, list] of byMeasure) {
+    const acc = new BarAccidentals(fifths);
+    for (const e of [...list].sort((a, b) => a.beat - b.beat || b.midi - a.midi)) {
+      if (acc.next(spell(e.midi, fifths, key))) bump(m, Math.round(e.beat / 0.25) * 0.25, 1.3);
+      if (e.glyph.endsWith(".")) bump(m, -1 - Math.round(e.beat / 0.25) * 0.25, 0.4);
+    }
+  }
+  for (const e of events) {
+    if (e.kind === "rest" && e.beats >= bar) continue;
+    add(e.measure, e.beat);
+    if (e.kind === "note" && e.tie) {
+      // the tied-over part starts each following bar it reaches
+      let left = e.tie, m = e.measure + 1;
+      while (left > 1e-6) { add(m, 0); left -= bar; m++; }
+    }
+  }
+  const knots: Record<number, Knots> = {}, weights: Record<number, number> = {};
+  for (const [m, list] of onsets) { const k = measureKnots(list, bar, extra.get(m)); knots[m] = k.knots; weights[m] = k.weight; }
+  return { knots, weights };
+}
+
 /** Re-place events after an edit changed a pitch. */
-export function layout(events: ScoreEvent[]): LaidOutEvent[] {
-  return events.map(place);
+export function layout(events: ScoreEvent[], meter: Meter = DEFAULT_METER,
+  spacing?: Record<number, Knots>, bars?: Record<number, [number, number]>): LaidOutEvent[] {
+  const bar = barBeats(meter);
+  if (!spacing) {
+    const sp = spacingFor(events, meter);
+    spacing = sp.knots;
+    bars = bars ?? barsFor(measureCountOf(events, bar), sp.weights);
+  }
+  return events.map(e => place(e, bar, spacing, bars));
 }
 
 function assemble(events: ScoreEvent[], tempo: Tempo, hairpins: Hairpin[] = []): Score {
-  const measures = Math.max(measureCountOf(events),
+  const meter = meterOf(tempo);
+  const measures = Math.max(measureCountOf(events, barBeats(meter)),
     ...hairpins.map(h => timeToPosition(h.end, tempo).measure + 1));
-  const withRests = addRests(events, measures);
-  const laid = layout(withRests).sort((a, b) =>
+  const withRests = addRests(events, measures, barBeats(meter), groupBeats(meter));
+  const { knots: spacing, weights } = spacingFor(withRests, meter);
+  const bars = barsFor(measures, weights);
+  const laid = layout(withRests, meter, spacing, bars).sort((a, b) =>
     a.measure - b.measure || a.beat - b.beat || b.midi - a.midi);
   return {
     events: laid,
@@ -142,13 +299,56 @@ function assemble(events: ScoreEvent[], tempo: Tempo, hairpins: Hairpin[] = []):
     systems: Math.max(1, Math.ceil(measures / MEASURES_PER_SYSTEM)),
     noteCount: laid.filter(e => e.kind === "note").length,
     hairpins: [...hairpins].sort((a, b) => a.start - b.start),
+    spacing,
+    bars,
   };
 }
 
+/** How to find the beat grid. Leave everything out to detect tempo and time
+    signature from the notes. */
+export interface GridOptions {
+  /** Quarter-note tempo the player chose. */
+  bpm?: number;
+  /** Time signature the player chose. */
+  meter?: Meter;
+  /** Seconds where the first downbeat falls (the end of the count-in). */
+  downbeat?: number;
+  /** Tempo from an audio beat tracker, used as a hint when detecting. */
+  hint?: number;
+  /** A complete grid saved earlier: used as is. */
+  tempo?: Tempo;
+}
+
+/** Decide the beat grid for a set of notes. */
+export function gridFor(apiNotes: ApiNote[], opts: GridOptions = {}): Tempo {
+  if (opts.tempo) return opts.tempo;
+  const starts = apiNotes.map(n => n.start);
+  if (opts.bpm) {
+    if (opts.meter) return skipEmptyBars(starts, fixedTempo(starts, opts.bpm, opts.meter, opts.downbeat));
+    // tempo chosen, time signature left to us: decide it on the chosen beat grid
+    const probe = fixedTempo(starts, opts.bpm, DEFAULT_METER, opts.downbeat);
+    const found = detectMeter(apiNotes.map(n => ({ start: n.start, end: n.end, midi: n.pitch_midi, amplitude: n.amplitude })), probe);
+    // after a count-in beat 1 is known; otherwise put it on the strong beat
+    const shift = opts.downbeat === undefined && found.confidence >= 0.3 ? found.shift : 0;
+    let offset = probe.offset + shift * (60 / opts.bpm);
+    if (shift) offset -= barBeats(found.meter) * 60 / opts.bpm;
+    return skipEmptyBars(starts, { ...probe, offset, meter: found.meter });
+  }
+  const tempo = estimateTempo(starts, { hint: opts.hint });
+  if (opts.meter) return { ...tempo, meter: opts.meter };
+  const found = detectMeter(apiNotes.map(n => ({ start: n.start, end: n.end, midi: n.pitch_midi, amplitude: n.amplitude })), tempo);
+  // beat 1 on the strong beat; notes before it become a pickup bar
+  const beat = 60 / tempo.bpm;
+  const bar = barBeats(found.meter) * beat;
+  let offset = tempo.offset + (found.confidence >= 0.3 ? found.shift : 0) * beat;
+  if (offset > tempo.offset + 1e-6) offset -= bar;
+  return { ...tempo, offset, meter: found.meter };
+}
+
 /** The full pipeline: raw backend notes to a placed, bar-lined score. */
-export function buildScore(apiNotes: ApiNote[], hairpins: Hairpin[] = [], strings?: (number | undefined)[]): Score {
-  if (apiNotes.length === 0) return EMPTY_SCORE;
-  const tempo = estimateTempo(apiNotes.map(n => n.start));
+export function buildScore(apiNotes: ApiNote[], hairpins: Hairpin[] = [], strings?: (number | undefined)[], grid: GridOptions = {}): Score {
+  if (apiNotes.length === 0) return grid.tempo || grid.bpm ? { ...EMPTY_SCORE, tempo: gridFor([], grid) } : EMPTY_SCORE;
+  const tempo = gridFor(apiNotes, grid);
   let events = quantizeNotes(apiNotes, tempo);
   if (strings) {
     // quantizeNotes sorts by time; carry each stored string choice across by its note
@@ -159,6 +359,26 @@ export function buildScore(apiNotes: ApiNote[], hairpins: Hairpin[] = [], string
     });
   }
   return assemble(events, tempo, hairpins);
+}
+
+/** A score split onto a grand staff: each staff gets its own notes and rests,
+    and bass-staff notes are placed for the bass clef. Note ids are kept, so
+    selecting and playback highlighting work the same. */
+export function splitGrandStaff(score: Score): { treble: LaidOutEvent[]; bass: LaidOutEvent[] } {
+  const meter = meterOf(score.tempo);
+  const notes = score.events.filter(e => e.kind === "note").map(({ sys: _s, x: _x, y: _y, ...rest }) => rest as ScoreEvent);
+  const staff = (list: ScoreEvent[], bass: boolean) => {
+    const withRests = addRests(list, score.measures, barBeats(meter), groupBeats(meter))
+      .map(e => (e.kind === "rest" ? { ...e, id: e.id + (bass ? 50000 : 0) } : e));
+    // both staves share the score's spacing, so notes played together line up
+    return layout(withRests, meter, score.spacing ?? {}, score.bars)
+      .map(e => (bass && e.kind === "note" ? { ...e, y: midiToBassY(e.midi) } : e))
+      .sort((a, b) => a.measure - b.measure || a.beat - b.beat || b.midi - a.midi);
+  };
+  return {
+    treble: staff(notes.filter(n => n.midi >= GRAND_SPLIT), false),
+    bass: staff(notes.filter(n => n.midi < GRAND_SPLIT), true),
+  };
 }
 
 /* ─── STORAGE ───
@@ -187,7 +407,7 @@ const TECH_CODE: Record<Technique, string> = {
 const CODE_TECH = Object.fromEntries(Object.entries(TECH_CODE).map(([k, v]) => [v, k])) as Record<string, Technique>;
 
 /** Rebuild from the compact form saved in Firestore. */
-export function buildScoreFromStoredNotes(stored: StoredNote[], hairpins: StoredHairpin[] = []): Score {
+export function buildScoreFromStoredNotes(stored: StoredNote[], hairpins: StoredHairpin[] = [], tempo?: Tempo): Score {
   return buildScore(stored.map((n, i) => ({
     id: i, ...(typeof n.lf === "number" ? { legato_from: n.lf } : {}),
     start: n.s, end: n.e, pitch_midi: n.m, pitch: midiToPitchLabel(n.m),
@@ -195,7 +415,7 @@ export function buildScoreFromStoredNotes(stored: StoredNote[], hairpins: Stored
     confidence: n.c ?? 1,
     techniques: [...(n.t ?? "")].map(ch => CODE_TECH[ch]).filter(Boolean),
     ...(n.hf ? { harmonic_fret: n.hf } : {}),
-  })), fromStoredHairpins(hairpins), stored.map(n => n.st));
+  })), fromStoredHairpins(hairpins), stored.map(n => n.st), tempo ? { tempo } : {});
 }
 
 /** Shrink back to the compact storage form — rests are derived, so they're dropped.
@@ -322,19 +542,16 @@ export function legatoSource(events: LaidOutEvent[], event: LaidOutEvent): LaidO
 
 /* ─── TIME ↔ PAGE ─── */
 export function timeToPosition(t: number, tempo: Tempo) {
+  const bar = barBeats(meterOf(tempo));
   const beats = Math.max(0, (t - tempo.offset) * (tempo.bpm / 60));
-  const measure = Math.floor(beats / BEATS_PER_MEASURE);
-  return { measure, beat: beats - measure * BEATS_PER_MEASURE };
+  const measure = Math.floor(beats / bar);
+  return { measure, beat: beats - measure * bar };
 }
 
 /** x on the page for a position in seconds, plus which system it lands on. */
-export function timeToX(t: number, tempo: Tempo) {
+export function timeToX(t: number, tempo: Tempo, spacing?: Record<number, Knots>, bars?: Record<number, [number, number]>) {
   const { measure, beat } = timeToPosition(t, tempo);
-  const usable = MEASURE_W - MEASURE_PAD * 2;
-  return {
-    sys: Math.floor(measure / MEASURES_PER_SYSTEM),
-    x: measureX(measure % MEASURES_PER_SYSTEM) + MEASURE_PAD + (Math.min(beat, BEATS_PER_MEASURE) / BEATS_PER_MEASURE) * usable,
-  };
+  return { sys: Math.floor(measure / MEASURES_PER_SYSTEM), x: beatToX({ tempo, spacing, bars }, measure, beat) };
 }
 
 /** The notes a hairpin covers: every note starting between its first and last note. */
@@ -355,8 +572,8 @@ export function hairpinSegments(h: Hairpin, score: Score) {
     a = { sys: first.sys, x: first.x - 6 };
     b = { sys: last.sys, x: last.x + 8 };
   } else {
-    a = timeToX(h.start, score.tempo);
-    b = timeToX(Math.max(h.end, h.start + 0.05), score.tempo);
+    a = timeToX(h.start, score.tempo, score.spacing, score.bars);
+    b = timeToX(Math.max(h.end, h.start + 0.05), score.tempo, score.spacing, score.bars);
   }
   const segments: { sys: number; x0: number; x1: number; from: number; to: number }[] = [];
   const total = Math.max(1e-6, (b.sys - a.sys) * (CONTENT_X1 - CONTENT_X0) + (b.x - a.x));
@@ -399,12 +616,19 @@ const NOTE_FILL = 0.96;                   // a written length sounds a touch sho
 export function beatsToSeconds(beats: number, tempo: Tempo) { return (beats * 60) / tempo.bpm; }
 
 /** Seconds for a page position: which system and measure an x falls in, and the beat. */
-export function xToTime(sys: number, x: number, tempo: Tempo, grid = 0.5) {
-  const m = Math.max(0, Math.min(MEASURES_PER_SYSTEM - 1, Math.floor((x - CONTENT_X0) / MEASURE_W)));
-  const usable = MEASURE_W - MEASURE_PAD * 2;
-  const raw = ((x - measureX(m) - MEASURE_PAD) / usable) * BEATS_PER_MEASURE;
-  const beat = Math.max(0, Math.min(BEATS_PER_MEASURE - grid, Math.round(raw / grid) * grid));
-  const totalBeats = (sys * MEASURES_PER_SYSTEM + m) * BEATS_PER_MEASURE + beat;
+export function xToTime(sys: number, x: number, tempo: Tempo, grid = 0.5, spacing?: Record<number, Knots>, bars?: Record<number, [number, number]>) {
+  // which bar of the line the x falls in (bars can differ in width)
+  let m = 0;
+  for (let i = 0; i < MEASURES_PER_SYSTEM; i++) {
+    const g = sys * MEASURES_PER_SYSTEM + i;
+    if (x >= barLeft({ bars }, g)) m = i;
+  }
+  const g = sys * MEASURES_PER_SYSTEM + m;
+  const bar = barBeats(meterOf(tempo));
+  const usable = barWidth({ bars }, g) - MEASURE_PAD * 2;
+  const raw = fracToBeat(spacing?.[g], (x - barLeft({ bars }, g) - MEASURE_PAD) / usable, bar);
+  const beat = Math.max(0, Math.min(bar - grid, Math.round(raw / grid) * grid));
+  const totalBeats = (sys * MEASURES_PER_SYSTEM + m) * bar + beat;
   return tempo.offset + beatsToSeconds(totalBeats, tempo);
 }
 
@@ -466,6 +690,16 @@ function requantize(notes: ScoreEvent[], tempo: Tempo, hairpins: Hairpin[]): Sco
     };
   });
   return assemble(events, tempo, hairpins);
+}
+
+/** Rebuild from plain notes (no layout), re-deriving beats from seconds. */
+export function rebuildFromNotes(notes: ScoreEvent[], tempo: Tempo, hairpins: Hairpin[] = []): Score {
+  return requantize(notes, tempo, hairpins);
+}
+
+/** The notes of a score without their page layout, for editing. */
+export function plainNotes(score: Score): ScoreEvent[] {
+  return score.events.filter(e => e.kind === "note").map(({ sys: _s, x: _x, y: _y, ...rest }) => rest as ScoreEvent);
 }
 
 /** Like rebuildAfterEdit, but re-derives beats from seconds — use after moving
@@ -702,15 +936,19 @@ export const INSTRUMENTS = [
   { id: "ukulele", name: "Ukulele",     emoji: "🪕", desc: "Soprano & Concert"   },
 ];
 
-export type Format = "sheet" | "tab" | "midi" | "wav";
+export type Format = "sheet" | "tab" | "grand" | "midi" | "wav";
+
+/** How a score is shown on screen and in PDF/PNG/SVG exports. */
+export type NotationView = "sheet" | "tab" | "grand";
 
 export const FORMATS: {
   id: Format; name: string; desc: string; ext: string; color: string; symbol: string;
 }[] = [
   { id: "sheet", name: "Sheet Music", desc: "Standard notation — PDF, PNG or SVG", ext: "PDF", color: "#f0c040", symbol: "𝄞" },
   { id: "tab",   name: "Guitar TAB",  desc: "Tablature with fret positions",       ext: "PDF", color: "#30d8a0", symbol: "⑥" },
-  { id: "midi",  name: "MIDI",        desc: "Digital instrument data file",        ext: ".mid", color: "#a78bfa", symbol: "♫" },
-  { id: "wav",   name: "WAV Audio",   desc: "Your take rendered to lossless audio", ext: ".wav", color: "#e8603c", symbol: "◉" },
+  { id: "grand", name: "Piano Score", desc: "Grand staff: treble and bass clefs, like piano music", ext: "PDF", color: "#60a5fa", symbol: "𝄢" },
+  { id: "midi",  name: "MIDI",        desc: "Your edited notes for any music app",      ext: ".mid", color: "#a78bfa", symbol: "♫" },
+  { id: "wav",   name: "WAV Audio",   desc: "Your edited music played back as lossless audio", ext: ".wav", color: "#e8603c", symbol: "◉" },
 ];
 
 export const CARD_PALETTE = [
@@ -737,8 +975,39 @@ export function fmtDate(ms: number) {
   return new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 }
 
+/** Instruments whose transcription accuracy has been tested. The rest work, but
+    the app warns that their notes haven't been checked yet. */
+export const READY_INSTRUMENTS = new Set(["guitar"]);
+export const isReady = (id: string) => READY_INSTRUMENTS.has(id);
+
 export function instrumentById(id: string) { return INSTRUMENTS.find(i => i.id === id); }
 export function formatById(id: string) { return FORMATS.find(f => f.id === id) ?? FORMATS[0]; }
+
+/** Instruments that TAB makes sense for (fretted strings). */
+export const hasTab = (instrument: string) => instrument === "guitar" || instrument === "bass" || instrument === "ukulele";
+
+/** The output formats offered for an instrument: TAB only for fretted
+    instruments, the grand staff only for piano. */
+export function formatsFor(instrument: string): Format[] {
+  const notation: Format[] = instrument === "piano" ? ["sheet", "grand"] : hasTab(instrument) ? ["sheet", "tab"] : ["sheet"];
+  return [...notation, "midi", "wav"];
+}
+
+/** Which notation to show for a format. MIDI and WAV are edited in the notation
+    the user prefers (TAB only where the instrument has it; piano on a grand staff). */
+export function viewFor(format: Format, instrument: string, preference: "sheet" | "tab" | null | undefined): NotationView {
+  if (format === "sheet" || format === "tab" || format === "grand") {
+    if (format === "tab" && !hasTab(instrument)) return "sheet";
+    return format;
+  }
+  if (preference === "tab" && hasTab(instrument)) return "tab";
+  return instrument === "piano" ? "grand" : "sheet";
+}
+
+/** The notation views available for an instrument (for view switches). */
+export function viewsFor(instrument: string): NotationView[] {
+  return formatsFor(instrument).filter((f): f is NotationView => f === "sheet" || f === "tab" || f === "grand");
+}
 
 /* ─── WHAT PLAYBACK AND MIDI EXPORT HEAR ─── */
 export function playableNotes(score: Score) {

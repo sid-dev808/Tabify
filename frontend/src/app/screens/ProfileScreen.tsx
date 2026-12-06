@@ -1,11 +1,12 @@
 import { useState } from "react";
 import type { User } from "firebase/auth";
 import { motion } from "motion/react";
-import { KeyRound, LogOut, Trash2, UserCog, Check } from "lucide-react";
+import { KeyRound, LogOut, Trash2, UserCog, Check, Music2 } from "lucide-react";
 
 import { authErrorMessage, changePassword, deleteAccount, logOut, setDisplayName } from "../../auth";
 import { deleteAllUserData } from "../../transcriptions";
-import { updateUserProfile } from "../../users";
+import { SiteFooter } from "./InfoPages";
+import { setNotationPreference, updateUserProfile, type NotationPreference } from "../../users";
 import { Btn, Field, NavBar, Notice, Screen, Spinner } from "../components/Shell";
 import { fmtDate } from "../lib/score";
 
@@ -23,9 +24,18 @@ function Card({ title, icon, children }: { title: string; icon: React.ReactNode;
   );
 }
 
-export default function ProfileScreen({ user, projectCount, onBack, onProfileChange }: {
+export default function ProfileScreen({ user, projectCount, onBack, onProfileChange, notation, onNotation }: {
   user: User; projectCount: number; onBack: () => void; onProfileChange?: () => void;
+  notation: NotationPreference | null; onNotation: (n: NotationPreference) => void;
 }) {
+  const [notationErr, setNotationErr] = useState<string | null>(null);
+  async function chooseNotation(n: NotationPreference) {
+    setNotationErr(null);
+    onNotation(n);
+    try { await setNotationPreference(user.uid, n); }
+    catch (err) { setNotationErr(err instanceof Error ? err.message : "Couldn't save that."); }
+  }
+
   /* ─── display name ─── */
   const [name, setName] = useState(user.displayName ?? "");
   const [nameBusy, setNameBusy] = useState(false);
@@ -164,6 +174,21 @@ export default function ProfileScreen({ user, projectCount, onBack, onProfileCha
             </div>
           </Card>
 
+          {/* Reading preference */}
+          <Card title="How you read music" icon={<Music2 size={16} />}>
+            <p className="text-[#9490a0] text-xs mb-3">MIDI and WAV takes open for editing in this notation.</p>
+            <div role="radiogroup" aria-label="Notation preference" className="grid grid-cols-2 gap-2">
+              {([["sheet", "Standard notation"], ["tab", "Guitar TAB"]] as const).map(([v, label]) => (
+                <button key={v} type="button" role="radio" aria-checked={notation === v} onClick={() => void chooseNotation(v)}
+                  className={`rounded-xl border px-3 py-2.5 text-sm text-left transition-colors ${notation === v
+                    ? "border-[#f0c040]/60 bg-[#f0c040]/10 text-[#f0ece4]" : "border-white/8 bg-white/5 text-[#9490a0] hover:text-[#f0ece4]"}`}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            {notationErr && <div className="mt-3"><Notice kind="error">{notationErr}</Notice></div>}
+          </Card>
+
           {/* Password */}
           <Card title="Change password" icon={<KeyRound size={16} />}>
             <form onSubmit={submitPassword} className="flex flex-col gap-3">
@@ -228,6 +253,7 @@ export default function ProfileScreen({ user, projectCount, onBack, onProfileCha
           </Card>
         </motion.div>
       </div>
+      <SiteFooter />
     </Screen>
   );
 }

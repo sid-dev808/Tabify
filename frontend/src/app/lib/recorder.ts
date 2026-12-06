@@ -86,7 +86,7 @@ const TAP_SOURCE = `
 class TabifyTap extends AudioWorkletProcessor {
   process(inputs) {
     const ch = inputs[0] && inputs[0][0];
-    if (ch) this.port.postMessage(ch.slice(0));
+    if (ch) this.port.postMessage({ t: currentTime, d: ch.slice(0) });
     return true;
   }
 }
@@ -108,6 +108,17 @@ export class PcmRecorder {
   analyser: AnalyserNode | null = null;
   /** "wav" when raw capture works, otherwise the compressed fallback. */
   mode: "wav" | "compressed" = "wav";
+  /** The AudioContext time of the take's first sample: converts the metronome's
+      clock to the recording's. */
+  firstSampleTime: number | null = null;
+
+  /** The recording's AudioContext, for scheduling clicks on the same clock. */
+  get context() { return this.ctx; }
+
+  /** Seconds into the take for a time on the AudioContext clock. */
+  toTakeTime(ctxTime: number) {
+    return ctxTime - (this.firstSampleTime ?? ctxTime);
+  }
 
   async start(stream: MediaStream, onLevel?: (l: Level) => void) {
     this.onLevel = onLevel;
@@ -130,14 +141,21 @@ export class PcmRecorder {
       await ctx.audioWorklet.addModule(url);
       URL.revokeObjectURL(url);
       const tap = new AudioWorkletNode(ctx, "tabify-tap", { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: "explicit" });
-      tap.port.onmessage = e => this.push(e.data as Float32Array);
+      tap.port.onmessage = e => {
+        const { t, d } = e.data as { t: number; d: Float32Array };
+        if (this.firstSampleTime === null) this.firstSampleTime = t;
+        this.push(d);
+      };
       source.connect(tap); tap.connect(silent);
       this.nodes.push(tap);
     } catch {
       try {
         // older browsers: the deprecated ScriptProcessor still delivers raw samples
         const proc = ctx.createScriptProcessor(4096, 1, 1);
-        proc.onaudioprocess = e => this.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+        proc.onaudioprocess = e => {
+          if (this.firstSampleTime === null) this.firstSampleTime = e.playbackTime;
+          this.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+        };
         source.connect(proc); proc.connect(silent);
         this.nodes.push(proc);
       } catch {
@@ -154,6 +172,7 @@ export class PcmRecorder {
     this.fallbackChunks = [];
     rec.ondataavailable = e => { if (e.data.size > 0) this.fallbackChunks.push(e.data); };
     rec.start();
+    this.firstSampleTime = this.ctx?.currentTime ?? 0;   // close enough: MediaRecorder starts now
     this.fallback = rec;
   }
 

@@ -43,6 +43,13 @@ services:
         sync: false
       - key: VITE_FIREBASE_APP_ID
         sync: false
+      # optional: shown on the Contact, Privacy and Terms pages
+      - key: VITE_CONTACT_EMAIL
+        sync: false
+      - key: VITE_OPERATOR_NAME
+        sync: false
+      - key: VITE_LEGAL_JURISDICTION
+        sync: false
     routes:
       - type: rewrite
         source: /*

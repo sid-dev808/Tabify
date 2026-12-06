@@ -84,6 +84,26 @@ Before they record, watch for:
 - Does the level meter stay green? Do they react to "too quiet" or "clipping"?
 - After transcribing, did Review say anything about the recording, and did it make sense to them?
 
+### 3f. Tempo, count-in and metronome (3 min)
+Ask them to record once with the tempo on **Detect**, then again with a tempo
+they choose, a 1-bar count-in and the metronome on.
+Watch for:
+- Do they understand the Tempo screen? Do they use Tap or Try the tempo?
+- Can they follow the 4-3-2-1 countdown and the bold beat in the 1 2 3 4 box?
+- Did the second take come out with cleaner rhythm? Did clicks show up as notes (speakers vs headphones)?
+
+### 3g. Shift vs overwrite (2 min)
+Ask them to make one note longer, then add a note in the middle of a bar.
+- Do they notice the Shift / Overwrite switch? Does what happened match what they expected?
+- Do they like hearing each edited note?
+
+### 3e. Chord suggestions (2 min)
+Point at the chord symbols above the staff only if they don't notice them.
+Watch for:
+- Do the chords sound right to them when they play along? Which bars feel wrong?
+- Do they find that tapping a chord lets them change it? Do they understand "Also fits these notes"?
+- Is the key (shown next to the tempo) right? Do they try the Key picker or the I V vi numbers?
+
 ### 4. Getting it out (3 min)
 Ask them to save it and get a copy they could send to a friend.
 
@@ -99,6 +119,9 @@ Watch for:
 4. *"If you could change one thing, what?"*
 
 Question 2 is the one that tells you what to build next.
+
+Then ask them to send one piece of feedback through **Feedback & contact** (bottom
+of the dashboard) and check it arrives in Firestore → `feedback`.
 
 ---
 
@@ -154,3 +177,39 @@ Would need before weekly use:
 - Anyone asking for a feature twice = that's your next build
 
 Log the sessions somewhere durable and revisit before the next round of changes.
+
+---
+
+## Automatic guitar accuracy bench (Dec 2026)
+
+100 synthetic guitar takes with known answers, run through the real server and
+the app's own notation code. Families: 20 melodies, 15 with vibrato, 15 with
+hammer-ons/pull-offs, 10 with natural harmonics, 8 with tremolo picking, 12 with
+chords, 10 in 3/4, 6/8 and 2/4, 10 mixed. One take in five (and all mixed ones)
+is degraded to sound like a laptop mic; one in seven has metronome clicks bleeding
+in; rests were added so damped notes are tested too. A note counts as right when
+its pitch is exact and it starts within 50 ms. The tempo and time signature are
+set as a player would on the Tempo screen; "auto" rows test leaving them on detect.
+
+| Measure | Before this round | Now |
+|---|---|---|
+| Notes found (recall) | 98.6% | 98.3% |
+| Notes correct (precision) | 95.3% | 97.2% |
+| Takes with every note right | — | 66 / 100 |
+| Notes on the right beat | 98.5% | 96.8%* |
+| Written length right | 88.3% | 91.5%* |
+| Auto tempo (or ×2/÷2) | 99 | 98 / 100 |
+| Auto time signature | 86 | 80 / 100* |
+| Vibrato P / R | 92 / 94 | 89 / 98 |
+| Hammer-on P / R | 0 / 0 | 70 / 87 |
+| Pull-off P / R | 0 / 0 | 89 / 73 |
+| Harmonic P / R | 76 / 45 | 94 / 92 |
+| Tremolo P / R | 51 / 94 | 83 / 94 |
+
+\* measured on the harder bench with rests; the old bench had none.
+
+Known weak spots: very wide vibrato (a whole tone) can be split into separate
+notes; slow tremolo is sometimes written as repeated notes; auto time signature
+on short phrases (set it on the Tempo screen); a few faint low notes on noisy mics.
+No automatic test can promise every note — have players check with **Hear it**.
+Per-take results: `Claude outputs/guitar-bench-results.txt`.

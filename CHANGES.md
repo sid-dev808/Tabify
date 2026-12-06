@@ -1,3 +1,183 @@
+# Changes — Dec 2026 (5): engraved notation, guitar accuracy, "not ready yet"
+
+### A. Standard notation and TAB, engraved properly
+- All music symbols now come from **Bravura**, the reference music font of the
+  SMuFL standard (used by Dorico; SIL Open Font License — see
+  `frontend/src/app/lib/glyphs.LICENSE.txt`). Glyph outlines are built into the
+  app as SVG paths, so nothing extra loads. Regenerate with
+  `frontend/scripts/extract-glyphs.py`.
+- Line weights follow Bravura's engraving defaults: thin staff lines, stems and
+  ledger lines; noteheads, beams and barlines in proportion. Notes are no longer
+  thick blobs.
+- Engraving rules from published engraving practice: stems up below the middle
+  line and down above it, with standard length (reaching the middle line from far
+  ledger notes); beams grouped by the beat (4/4 eighths in half bars, 6/8 in
+  dotted quarters) with limited slant; seconds in chords set on both sides of the
+  stem; ties across bar lines instead of cutting notes at the bar; spacing that
+  grows with note length and makes room for accidentals and dots; bar widths that
+  follow how busy each bar is.
+- Correct key signatures and accidentals: notes are spelled for the key (F♯ in D
+  major, B♭ in F major), accidentals last to the end of the bar, naturals cancel
+  them.
+- Guitar is written an octave up with the "treble clef with 8 below", as in
+  printed guitar music; bass uses the matching bass clef.
+- Classical-guitar markings: circled string numbers (when you chose a string, or
+  high on a low string), **harm. 12** with diamond noteheads for natural
+  harmonics, a vibrato wiggle, slurs for hammer-ons and pull-offs, tremolo strokes
+  on the stem. The tempo mark (♩ = 120) sits top left.
+- TAB has its proper clef and time signature, rhythm stems and beams under the
+  staff, harmonics as `<12>` with "Harm.", vibrato wiggles, H/P slurs and tremolo.
+
+### B. Guitar accuracy (100-take test bench, see TESTING.md)
+- Octave "ghost" notes basic-pitch adds above low notes are removed.
+- Natural harmonics: no longer blocked by notes still ringing from before (they
+  are usually let ring); notes with vibrato are never called harmonics.
+- Hammer-ons/pull-offs: found when basic-pitch ended the earlier note too soon,
+  as long as the pitch tracker still hears it ringing.
+- Written note lengths: a note left to ring is written up to the next one, as a
+  copyist would; a note you **damp** gets a rest after it. The server now tells
+  the app which notes were damped (new `damped` field; older servers fall back
+  on how long the note sounded). A bass note ringing under higher notes keeps its
+  own length.
+
+### C. Other instruments marked "not ready yet"
+- Only guitar has been accuracy-tested, so every other instrument shows a **Not
+  ready yet** badge. Choosing one explains why and offers "Use guitar", "Try it
+  anyway" or "Cancel". The instrument menu says the same.
+
+### Files
+Frontend: `App.tsx`, `components/Notation.tsx`, `lib/editing.ts`, `lib/rhythm.ts`,
+`lib/score.ts`, new `lib/engrave.ts`, `lib/glyphs.ts`, `lib/glyphs.LICENSE.txt`,
+`scripts/extract-glyphs.py`, `ATTRIBUTIONS.md`.
+Backend: `app.py` (sends `damped`), `transcription.py`.
+
+---
+
+# Changes — Nov 2026 (4): tempo & metronome, shift/overwrite editing, formats
+
+### A. Tempo, time signature, count-in and metronome
+- A new **Tempo** screen before recording: tempo (♩ = 40–208, with names like
+  Andante, plus a **Tap** button) and time signature (4/4, 3/4, 2/4, 6/8). Both
+  can be left on **Detect automatically**.
+- **Count-in** of 1 or 2 bars, shown as a big 4-3-2-1 on screen, optionally as
+  clicks. **Metronome** while playing: off, on screen, or on screen + click.
+  "Try the tempo" plays it before you record.
+- The Record screen shows a **1 2 3 4** box with the current beat in bold and the
+  **time signature** in bold beside it, plus **Count-in on/off**, **Start/Stop
+  metronome** and click on/off buttons, so you can change your mind there.
+- With a chosen tempo the notation no longer guesses: the bars come from your
+  tempo, and after a count-in beat 1 is known exactly. A steady delay from
+  speakers or Bluetooth headphones is absorbed automatically.
+- When the tempo is left on detect, a second opinion comes from the audio itself
+  (the MIT-licensed `web-audio-beat-detector` library) and is used to settle
+  ties. Time signature detection picks 3/4 or 4/4 from where the strong beats fall.
+- **Does the click get into the transcription?** It can, if you use speakers. The
+  server skips the count-in entirely, the clicks are high blips (1.6/2 kHz)
+  outside most instruments' range, and any short high note that lands right on
+  a click is removed. Headphones are still recommended (the app says so).
+- **Time signatures everywhere:** notation, chord symbols, rests (whole-bar rests
+  in any metre, dotted-quarter grouping in 6/8), playback and saved projects.
+  A note is never written past its bar line.
+- Tempo and time signature can be fixed after recording in Edit (time signature
+  menu, ×2 / ÷2 tempo).
+
+### B. Silence trimmed
+- The server transcribes only the part of the take where something is playing
+  (and nothing before the end of the count-in). Note times stay on the
+  recording's clock. Empty bars before the music are dropped from the score.
+
+### C. Editing
+- **Shift / Overwrite switch** (also the M key). Shift: adding or lengthening a
+  note pushes everything after it later; shortening or removing pulls it back.
+  Overwrite: new and longer notes replace what they cover. Moved notes are put
+  exactly on their new beat, and crescendos and chord picks move with them.
+- **Hear edits:** every note you add or change plays (can be muted).
+- **Compact panel:** sections fold open and shut (remembered); the bar you're
+  working on is tinted on the score. Number keys 1–7 set the length. More
+  lengths (dotted quarter, dotted half).
+- "Stack on notes already there" adds chord notes without shifting anything.
+
+### D. The 90% hang (WAV / MIDI)
+- Cause: every time you went back and picked another output format (e.g. WAV
+  or MIDI after Sheet), the whole take was uploaded and transcribed again. On
+  the small Render server that often took minutes, with the bar parked at 90%.
+- Now a take is transcribed **once**; changing the format reuses it (and keeps
+  your edits). Long waits show the elapsed time and a Cancel button, and after
+  6 minutes there's a clear message with **Try again** instead of an endless bar.
+- **WAV now contains your edited music** (played by the same instrument sound as
+  "Hear it"), not just the raw recording; the original recording is still an option.
+
+### E. Notation preference, instruments, saved work
+- Sign-up asks **"How do you read music?"** (standard notation or TAB); it's saved
+  to the account, changeable on Profile, and asked once on the dashboard for
+  older accounts. MIDI and WAV takes are edited in that notation.
+- **Piano** gets a **Piano Score** (grand staff: treble + bass clef) instead of
+  guitar TAB. **TAB is only offered for guitar, bass and ukulele** (not violin,
+  voice, sax or drums).
+- **Change the instrument** on the Record and Review-take screens without losing
+  the recording.
+- **Saved transcriptions can be edited** (Edit → Save changes) and downloaded
+  in **any format**: PDF/PNG/SVG in any view, MIDI, and WAV.
+- Saves now keep the exact beat grid (tempo, beat 1, time signature).
+
+### Known limits
+- Notes don't tie across bar lines yet: a note that would cross one is written
+  up to the bar line (it still plays for its full length).
+- Bass and ukulele TAB still use guitar tuning.
+- No transcription can be guaranteed 100% right. Setting the tempo and
+  using the count-in are the biggest accuracy wins.
+
+---
+
+# Changes — Nov 2026 (3): chord suggestions, feedback & contact, privacy and terms
+
+### A. Chord suggestions above every bar
+Like the chord symbols on MuseScore, Ultimate Guitar or Hooktheory, every bar
+now shows a chord above the staff (and above the TAB) that fits both its notes
+and the key of the piece.
+- **Key** is detected with the standard Krumhansl–Kessler method (notes weighted
+  by length, strong beats and the bass) and shown in the header, e.g.
+  "♩ = 120 • C MAJOR".
+- **Chords** come from the key's own chords (plus the borrowed V / V7 in minor).
+  Seventh chords only appear when the seventh is really played. A short
+  progression pass prefers moves real music makes (IV→V→I, ii→V…) and starting
+  and ending on the tonic.
+- A bar gets **two chords** when the harmony clearly changes halfway, e.g. the
+  cadence "G C" at the end of a phrase.
+- **Edit:** tap a chord to change it. The panel shows other chords that fit those
+  notes, every chord in the key, "No chord here" and "Back to the suggestion".
+  The idle panel has Off / C G Am / I V vi (chord names or Roman numerals) and a
+  **Key** picker for when the detected key is wrong.
+- Chord picks, the key and the display choice are **saved with the
+  transcription** and survive note edits. Saved projects have their own
+  No chords / C G Am / I V vi switch. PDF, PNG and SVG exports include the chords.
+- Tested on I–IV–V–I, i–iv–V–i, I–V–vi–IV, flat keys, G7, melody-only and
+  harmonized "Twinkle" (C F | F C | G C).
+
+### B. Feedback & contact page
+- Bug / Idea / Question / Other, a message (up to 5,000 characters), an opt-in
+  "you can reply to me" (only then is the account email attached) and an opt-in
+  browser/device description.
+- Saved to a new write-only Firestore collection, `feedback`. **Republish
+  `firestore.rules`** for it to work (see SETUP.md).
+- Shows a contact email when `VITE_CONTACT_EMAIL` is set.
+
+### C. Privacy Policy and Terms of Service
+- Written from what the app actually does: Firebase accounts and saved work,
+  recordings deleted after transcription (within an hour at most), Render
+  hosting, Google Fonts, the remembered microphone, no analytics or ads,
+  account deletion from Profile.
+- Linked from a footer on the sign-in, dashboard and profile screens, and from
+  "By creating an account you agree to…" on sign-up (those open in a new tab so
+  the form isn't lost). Direct links: `/#/privacy`, `/#/terms`, `/#/feedback`.
+- A template, not legal advice: have it reviewed before a public launch.
+
+### Also
+- Page layout has a little more room above each staff for the chord symbols.
+- Stored chord settings are validated when loaded.
+
+---
+
 # Changes — Nov 2026 (2): harmonics, recording quality, playable transcriptions
 
 ### A. Far more real harmonics are found

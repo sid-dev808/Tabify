@@ -156,6 +156,29 @@ function noiseBuffer(ctx: BaseAudioContext, seconds: number) {
   return buffer;
 }
 
+/** Master gain plus the instrument's body: a few resonances and a top-end
+    roll-off, shared by every note. Notes connect to `input`. */
+function instrumentChain(ctx: BaseAudioContext, voice: Voice, noteCount: number) {
+  const master = ctx.createGain();
+  // Keep the mix from clipping when a dense chord lands.
+  master.gain.value = voice.gain / Math.max(1, Math.sqrt(Math.min(noteCount, 8)));
+  const chain: AudioNode[] = [];
+  for (const [freq, db] of voice.body) {
+    const peq = ctx.createBiquadFilter();
+    peq.type = "peaking"; peq.frequency.value = freq; peq.Q.value = 1.1; peq.gain.value = db;
+    chain.push(peq);
+  }
+  const lowpass = ctx.createBiquadFilter();
+  lowpass.type = "lowpass"; lowpass.frequency.value = voice.lowpass; lowpass.Q.value = 0.5;
+  chain.push(lowpass);
+  const bus = ctx.createGain();
+  let node: AudioNode = bus;
+  for (const c of chain) { node.connect(c); node = c; }
+  node.connect(master);
+  master.connect(ctx.destination);
+  return { input: bus as AudioNode, master };
+}
+
 export class ScorePlayer {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
@@ -194,27 +217,7 @@ export class ScorePlayer {
     if (ctx.state === "suspended") await ctx.resume();
 
     const voice = voiceFor(instrument);
-    const master = ctx.createGain();
-    // Keep the mix from clipping when a dense chord lands.
-    master.gain.value = voice.gain / Math.max(1, Math.sqrt(Math.min(notes.length, 8)));
-
-    // The instrument's body: a few resonances and a top-end roll-off, shared by every note.
-    let input: AudioNode = master;
-    const chain: AudioNode[] = [];
-    for (const [freq, db] of voice.body) {
-      const peq = ctx.createBiquadFilter();
-      peq.type = "peaking"; peq.frequency.value = freq; peq.Q.value = 1.1; peq.gain.value = db;
-      chain.push(peq);
-    }
-    const lowpass = ctx.createBiquadFilter();
-    lowpass.type = "lowpass"; lowpass.frequency.value = voice.lowpass; lowpass.Q.value = 0.5;
-    chain.push(lowpass);
-    const bus = ctx.createGain();
-    let node: AudioNode = bus;
-    for (const c of chain) { node.connect(c); node = c; }
-    node.connect(master);
-    input = bus;
-    master.connect(ctx.destination);
+    const { input, master } = instrumentChain(ctx, voice, notes.length);
     this.master = master;
 
     const ordered = [...notes].sort((a, b) => a.start - b.start).slice(0, MAX_VOICES);
@@ -245,7 +248,40 @@ export class ScorePlayer {
     this.raf = requestAnimationFrame(tick);
   }
 
-  private schedule(ctx: AudioContext, out: AudioNode, voice: Voice, note: PlayableNote, t0: number, instrument?: string) {
+  /** Play one note straight away — the editor sounds every note you change. */
+  async audition(note: Omit<PlayableNote, "id"> & { id?: number }, instrument?: string) {
+    try {
+      const ctx = this.ctx ?? new AudioContext();
+      this.ctx = ctx;
+      if (ctx.state === "suspended") await ctx.resume();
+      const voice = voiceFor(instrument);
+      const { input, master } = instrumentChain(ctx, voice, 1);
+      const length = Math.min(1.2, Math.max(0.15, note.end - note.start));
+      this.schedule(ctx, input, voice, { ...note, id: note.id ?? -1, start: 0, end: length }, ctx.currentTime + 0.01, instrument);
+      setTimeout(() => master.disconnect(), (length + 1) * 1000);
+    } catch { /* no audio device: editing still works */ }
+  }
+
+  /** Render notes to audio offline, as fast as the machine allows. */
+  async render(notes: PlayableNote[], instrument?: string, sampleRate = 44100): Promise<AudioBuffer> {
+    const voice = voiceFor(instrument);
+    const ordered = [...notes].sort((a, b) => a.start - b.start).slice(0, MAX_VOICES);
+    const origin = ordered.length ? ordered[0].start : 0;
+    const shifted = ordered.map(n => ({ ...n, start: n.start - origin + 0.05, end: n.end - origin + 0.05 }));
+    const seconds = Math.max(0.5, ...shifted.map(n => n.end)) + 1.5;
+    const ctx = new OfflineAudioContext(1, Math.ceil(seconds * sampleRate), sampleRate);
+    const { input } = instrumentChain(ctx, voice, notes.length);
+    const cache = this.cache;
+    this.cache = new Map();                  // buffers belong to one context
+    try {
+      for (const note of shifted) this.schedule(ctx, input, voice, note, 0, instrument);
+      return await ctx.startRendering();
+    } finally {
+      this.cache = cache;
+    }
+  }
+
+  private schedule(ctx: BaseAudioContext, out: AudioNode, voice: Voice, note: PlayableNote, t0: number, instrument?: string) {
     const tech = new Set(note.techniques ?? []);
     const length = Math.max(0.08, note.end - note.start);
     const on = t0 + note.start;

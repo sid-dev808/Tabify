@@ -44,6 +44,9 @@ LENIENT_ONSET, LENIENT_FRAME = 0.6, 0.3
 MIN_NOTE_FRAMES = int(round(0.080 * AUDIO_SAMPLE_RATE / FFT_HOP))   # 80 ms
 LENIENT_MIN_AMPLITUDE = 0.3
 GHOST_RATIO = 0.8                       # an overtone must be this much weaker than its root
+DAMP_MIN_DROP_DB = 10.0                 # a level fall this steep within 60 ms is a damped note
+OCTAVE_GHOST_MAX_CONF = 0.9             # an unsure note an overtone above a sure one, struck with it…
+OCTAVE_GHOST_ROOT_CONF = 0.95           # …and no longer than it, is the lower note's overtone
 OVERTONES = (12, 19, 24, 28)            # octave, octave+5th, 2 octaves, 2 octaves+maj 3rd
 SWIFT_MIN_CONFIDENCE = 0.7
 SWIFT_HOLD_MS = 80.0
@@ -59,6 +62,10 @@ HAMMER_MAX_JUMP_DB = 2.0                # loudness jump at the new note; picks j
 PULL_MAX_JUMP_DB = 3.2                  # a pull-off plucks the string a little
 PULL_MAX_JUMP_DB_SOFT = 5.5             # ...up to this much, if there is no pick click above 2 kHz
 PULL_MAX_HF_JUMP_DB = 14.0
+LEGATO_MAX_JUMP_DB = 5.5                # level rise allowed with no pick click
+LEGATO_MAX_HF_JUMP_DB = 6.0             # picks rise 17+ dB above 2 kHz (10th pct); legato ~0
+LEGATO_MAX_HF_JUMP_DB_QUIET = 10.0      # when the level doesn't rise at all
+LEGATO_MAX_GAP_RINGING = 0.8          # …or this, if SwiftF0 hears the old pitch to the end
 LEGATO_MAX_GAP = 0.25                   # the old note may end this early if SwiftF0 still hears it
 LEGATO_GHOST_CONF = 0.6                 # sounding notes below this confidence are treated as ghosts
 LEGATO_MAX_INTERVAL = 5                 # semitones reachable without a new pick
@@ -75,6 +82,7 @@ TREMOLO_MIN_SECONDS = 0.3
 TREMOLO_LAGS = (5, 12)                  # model frames between picks: 17 Hz .. 7 Hz
 TREMOLO_MIN_SCORE = 0.9                 # onset + flux periodicity, measured on the test sets
 TREMOLO_MIN_SCORE_SINGLE = 1.0
+TREMOLO_MIN_ONSET_SINGLE = 0.45         # onset-activation periodicity a single note needs
 EARLY_PICK_MIN = 0.35                   # onset activation that counts as a hidden first pick
 HARMONIC_MIN_SECONDS = 0.2              # rings at least this long (measured from SwiftF0)
 HARMONIC_MIN_PROB = 0.9                 # model probability; cross-validated: ~92% of marks right, ~80% found
@@ -122,6 +130,7 @@ class Note:
     vibrato_rate: Optional[float] = None
     vibrato_cents: Optional[float] = None
     legato_from: Optional["Note"] = None     # the note a hammer-on / pull-off slurs from
+    damped: bool = False                     # the player stopped it before the next note
 
 
 # ───────────────────────── note detection ─────────────────────────
@@ -290,7 +299,7 @@ def tremolo_score(model_output, audio, sr, start, end, midi):
         s1, lag = _periodicity(onset[int(start * fps) + 2:int(end * fps) - 2, k], lo, hi)
     s2, lag2 = _periodicity(_partial_flux(audio, sr, start + 0.02, end - 0.02, midi), lo, hi)
     lag = lag or lag2
-    return max(s1, 0.0) + max(s2, 0.0), (fps / lag if lag else 0.0)
+    return max(s1, 0.0) + max(s2, 0.0), (fps / lag if lag else 0.0), max(s1, 0.0)
 
 
 def _earlier_pick(model_output, start, midi, before):
@@ -338,9 +347,16 @@ def collapse_tremolo(notes: List[Note], model_output=None, audio=None, sr=None, 
                 is_trem, rate = True, float(1.0 / np.median(iois))
             # vibrato also makes the spectrum pulse; a single bent note is not tremolo
             if audio is not None and (len(chain) >= 2 or not _has_vibrato(_vibrato_of(n, swift))):
-                score, picks = tremolo_score(model_output, audio, sr, start, end, n.pitch)
-                # a single long note needs stronger evidence than a chain the model already split
-                if score >= (TREMOLO_MIN_SCORE if len(chain) >= 2 else TREMOLO_MIN_SCORE_SINGLE):
+                score, picks, onset_part = tremolo_score(model_output, audio, sr, start, end, n.pitch)
+                # A single long note needs stronger evidence than a chain the model
+                # already split: the model must itself hear regular re-picks. A plain
+                # decaying note can make the spectral flux look periodic on its own
+                # (Dec 2026 bench: 48 false marks in 1,227 notes without this, 3 with it).
+                single_ok = score >= TREMOLO_MIN_SCORE_SINGLE and onset_part >= TREMOLO_MIN_ONSET_SINGLE
+                # two or three repeated notes are usually just repeated notes (and a held
+                # note with vibrato pulses too): they need the model's re-picks as well
+                short_ok = score >= TREMOLO_MIN_SCORE and onset_part >= TREMOLO_MIN_ONSET_SINGLE
+                if (score >= TREMOLO_MIN_SCORE) if len(chain) >= 4 else short_ok if len(chain) >= 2 else single_ok:
                     is_trem, rate = True, picks or rate
         if is_trem:
             start = _earlier_pick(model_output, start, n.pitch, out)
@@ -389,8 +405,13 @@ def detect_legato(notes: List[Note], swift, audio=None, sr=None) -> None:
     for i, n2 in enumerate(notes):
         if "tremolo" in n2.techniques:
             continue
-        cands = [m for m in notes[:i] if m.start < n2.start - 0.04 and m.end >= n2.start - LEGATO_MAX_GAP
-                 and 1 <= abs(m.pitch - n2.pitch) <= LEGATO_MAX_INTERVAL]
+        # basic-pitch often ends the old note well before it really stops: allow a
+        # longer gap when SwiftF0 still hears the old pitch right up to the new note
+        near = [m for m in notes[:i] if m.start < n2.start - 0.04 and 1 <= abs(m.pitch - n2.pitch) <= LEGATO_MAX_INTERVAL]
+        cands = [m for m in near if m.end >= n2.start - LEGATO_MAX_GAP]
+        if not cands:
+            cands = [m for m in near if m.end >= n2.start - LEGATO_MAX_GAP_RINGING
+                     and _string_rings_at(swift, n2.start, m.pitch) >= LEGATO_MIN_RINGING]
         # ghost notes (unsure, or an overtone of one of the two) don't break a single-line context
         def ghost(m):
             return m.confidence < LEGATO_GHOST_CONF or any(abs(m.pitch - c.pitch) in OVERTONES for c in [n2] + cands)
@@ -407,13 +428,16 @@ def detect_legato(notes: List[Note], swift, audio=None, sr=None) -> None:
             continue                                    # the string stopped: it was picked again
         up = n2.pitch > n1.pitch
         jump = _attack_jump_db(swift, n2.start)
-        if up:
-            ok = jump <= HAMMER_MAX_JUMP_DB
+        hf = _attack_hf_jump_db(audio, sr, n2.start)
+        # No new pick means two things at once: the level barely rises, and there is
+        # no pick click above 2 kHz. Checking both (Dec 2026 bench, 100 takes) took
+        # precision from ~45% to ~85%: soft picks often pass the level test alone.
+        # A pull-off plucks the string a little, so it may be somewhat louder.
+        if audio is None:
+            ok = jump <= (HAMMER_MAX_JUMP_DB if up else PULL_MAX_JUMP_DB)
         else:
-            # a pull-off plucks the string, so it can be louder than a hammer-on;
-            # allow more loudness when there is no pick click in the highs
-            ok = jump <= PULL_MAX_JUMP_DB or (
-                jump <= PULL_MAX_JUMP_DB_SOFT and _attack_hf_jump_db(audio, sr, n2.start) <= PULL_MAX_HF_JUMP_DB)
+            ok = (jump <= LEGATO_MAX_JUMP_DB and hf <= LEGATO_MAX_HF_JUMP_DB) or (
+                jump <= HAMMER_MAX_JUMP_DB and hf <= LEGATO_MAX_HF_JUMP_DB_QUIET)
         if ok:
             n2.techniques.append("hammer_on" if up else "pull_off")
             n2.legato_from = n1
@@ -542,7 +566,14 @@ def detect_harmonics(notes: List[Note], audio, sr, instrument: str, swift=None) 
         return
     starts = sorted(m.start for m in notes)
     for n in notes:
-        if "tremolo" in n.techniques or _polyphony(notes, n) > 0:
+        # no other note struck with it. Notes still ringing from before don't count:
+        # harmonics are usually let ring into each other (Dec 2026 bench: counting
+        # them was behind most of the missed harmonics)
+        at_start = [m for m in notes if m is not n and m.confidence >= LEGATO_GHOST_CONF
+                    and abs(m.pitch - n.pitch) not in OVERTONES
+                    and abs(m.start - n.start) <= 0.04]
+        # a note bent in pitch (vibrato) isn't a harmonic: harmonics are played still
+        if "tremolo" in n.techniques or "vibrato" in n.techniques or at_start:
             continue
         nodes = [(open_m, HARMONIC_NODES[n.pitch - open_m]) for open_m in tuning
                  if (n.pitch - open_m) in HARMONIC_NODES]
@@ -675,13 +706,54 @@ def fit_to_instrument(notes: List[Note], model_output, instrument: str) -> List[
     return notes
 
 
+def mark_damped(notes: List[Note], audio, sr) -> None:
+    """Whether each note was stopped (a rest follows) or left to ring into the next.
+
+    A pick fades slowly — on a noisy mic it fades into the noise well before the
+    next note — but a player damping the string makes the level fall off a cliff.
+    The app writes a note up to the next one unless it was damped. Dec 2026 bench:
+    notes before a rest fall 55–87 dB in 60 ms on clean takes (≈9 dB median on noisy
+    ones); notes meant to ring on never fall more than ~7 dB."""
+    if audio is None or not len(audio) or not notes:
+        return
+    hop, win = int(0.01 * sr), int(0.02 * sr)
+    if len(audio) <= win:
+        return
+    frames = np.lib.stride_tricks.sliding_window_view(np.asarray(audio, np.float32), win)[::hop]
+    env = 20 * np.log10(np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1)) + 1e-9)
+    onsets = sorted({round(n.start, 3) for n in notes})
+    for n in notes:
+        later = [t for t in onsets if t > n.start + 0.05]
+        until = later[0] - 0.04 if later else n.end + 0.3
+        a, b = max(0, int((n.end - 0.12) / 0.01)), min(len(env) - 6, int(until / 0.01) - 6)
+        if b <= a:
+            continue
+        drop = float(np.max(env[a:b] - env[a + 6:b + 6]))
+        n.damped = drop >= DAMP_MIN_DROP_DB
+
+
+def drop_octave_ghosts(notes: List[Note]) -> List[Note]:
+    """basic-pitch often adds a quiet copy of a low note an octave (or two) up, struck
+    at the same moment. Once confidence is known, drop such a copy when it is unsure,
+    its root is sure, and it doesn't outlast the root. A real octave played with it is
+    heard with full confidence and stays (Dec 2026 bench: ~45 of 90 extra notes)."""
+    def ghost(n):
+        return n.confidence < OCTAVE_GHOST_MAX_CONF and any(
+            m is not n and n.pitch - m.pitch in OVERTONES and abs(m.start - n.start) <= 0.04
+            and m.confidence >= OCTAVE_GHOST_ROOT_CONF and n.end <= m.end + 0.05
+            for m in notes)
+    return [n for n in notes if not ghost(n)]
+
+
 def analyse(model_output, swift, audio, sr, instrument, min_freq=None, max_freq=None) -> List[Note]:
     notes = detect_notes(model_output, swift, min_freq, max_freq)
     score_confidence(notes, swift)          # without SwiftF0 it falls back to the other cues
+    notes = drop_octave_ghosts(notes)
     notes = fit_to_instrument(notes, model_output, instrument)
     notes = collapse_tremolo(notes, model_output, audio, sr, swift)
     if swift is not None:
         detect_legato(notes, swift, audio, sr)
         detect_vibrato(notes, swift)
     detect_harmonics(notes, audio, sr, instrument, swift)
+    mark_damped(notes, audio, sr)
     return notes

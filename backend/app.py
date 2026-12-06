@@ -582,6 +582,68 @@ def run_analysis(audio_path, instrument, min_freq, max_freq):
     return notes, hairpins
 
 
+# ── silence trimming ──
+# A take usually starts with a second or two of silence (reaching for the
+# instrument, the count-in) and ends with some more. Transcribing silence only
+# costs time on a small server and invites the model to "hear" notes in room
+# noise, so only the part where something is actually playing is transcribed.
+# Note times are reported on the original recording's clock.
+TRIM_HOP_SECONDS = 0.02
+TRIM_PAD_BEFORE = 0.15      # keep the very start of the first attack
+TRIM_PAD_AFTER = 0.5        # and the ring of the last note
+
+
+def active_bounds(audio, rate, skip_until=0.0):
+    """(start, end) in seconds of the part of `audio` where something plays,
+    ignoring everything before `skip_until` (the count-in). None if nothing does."""
+    hop = max(1, int(rate * TRIM_HOP_SECONDS))
+    first = int(max(0.0, skip_until) * rate) // hop
+    frames = audio[: len(audio) // hop * hop].reshape(-1, hop)
+    if len(frames) <= first + 2:
+        return None
+    db = 20 * np.log10(np.sqrt(np.mean(frames ** 2, axis=1)) + 1e-9)
+    noise = float(np.percentile(db, 10))
+    peak = float(np.max(db[first:]))
+    threshold = max(noise + 12.0, peak - 45.0)
+    loud = db > threshold
+    loud[:first] = False
+    # two loud frames in a row: a lone pop or click doesn't start the music
+    steady = loud[:-1] & loud[1:]
+    idx = np.flatnonzero(steady)
+    if len(idx) == 0:
+        return None
+    start = max(skip_until, idx[0] * TRIM_HOP_SECONDS - TRIM_PAD_BEFORE)
+    end = min(len(audio) / rate, (idx[-1] + 2) * TRIM_HOP_SECONDS + TRIM_PAD_AFTER)
+    return max(0.0, start), end
+
+
+def trim_for_analysis(canonical_path, target_path, skip_until=0.0):
+    """Write just the playing part of the take to target_path. Returns
+    (path to transcribe, seconds cut from the start, (start, end) kept)."""
+    try:
+        audio, rate = sf.read(canonical_path, dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        total = len(audio) / rate
+        bounds = active_bounds(audio, rate, skip_until)
+        if bounds is None:
+            # nothing above the noise after the count-in: still skip the count-in
+            if skip_until <= 0.05:
+                return canonical_path, 0.0, (0.0, total)
+            bounds = (min(skip_until, total), total)
+        start, end = bounds
+        if start < 0.05 and end > total - 0.05:
+            return canonical_path, 0.0, (0.0, total)
+        a, b = int(start * rate), int(end * rate)
+        if b - a < int(0.1 * rate):
+            return canonical_path, 0.0, (0.0, total)
+        sf.write(target_path, audio[a:b], rate, subtype="PCM_16")
+        return target_path, a / rate, (a / rate, b / rate)
+    except Exception as exc:  # noqa: BLE001 - trimming is an optimisation, never fatal
+        print(f"[tabify] silence trim skipped: {type(exc).__name__}: {exc}")
+        return canonical_path, 0.0, None
+
+
 def recording_quality(path):
     """How good the take is as a recording, so the app can say how to make the next
     one better: loudest point, how far the playing sits above the room's noise, and
@@ -852,13 +914,27 @@ def transcribe():
 
     min_freq, max_freq = INSTRUMENT_FREQUENCY_BOUNDS.get(instrument, (None, None))
 
+    # The app sends skip_until = end of the count-in, so its clicks are never
+    # transcribed; trim=0 turns the silence trimming off.
+    try:
+        skip_until = min(max(0.0, float(request.form.get("skip_until", 0) or 0)), clip_seconds)
+    except ValueError:
+        skip_until = 0.0
+    analysis_path, lead, kept = canonical_path, 0.0, None
+    if request.form.get("trim", "1") != "0" or skip_until > 0:
+        analysis_path, lead, kept = trim_for_analysis(
+            canonical_path, os.path.join(job_dir.name, "trimmed.wav"), skip_until)
+
     notes = None
     dynamics = []
     engine = "basic-pitch"
     if note_analysis is not None and USE_ANALYSIS:
         try:
-            analysed, hairpins = run_analysis(canonical_path, instrument, min_freq, max_freq)
-            dynamics = [{"kind": h.kind, "start": round(h.start, 4), "end": round(h.end, 4)} for h in hairpins]
+            analysed, hairpins = run_analysis(analysis_path, instrument, min_freq, max_freq)
+            for n in analysed:              # back onto the full recording's clock
+                n.start += lead
+                n.end += lead
+            dynamics = [{"kind": h.kind, "start": round(h.start + lead, 4), "end": round(h.end + lead, 4)} for h in hairpins]
             midi_data = notes_to_midi(analysed, instrument)
             ids = {id(n): i for i, n in enumerate(sorted(analysed, key=lambda m: (m.start, m.pitch)))}
             notes = [
@@ -873,6 +949,7 @@ def transcribe():
                     "amplitude": round(float(n.amplitude), 3),
                     "confidence": round(float(n.confidence), 3),
                     "techniques": list(n.techniques),
+                    "damped": bool(getattr(n, "damped", False)),
                     **({"harmonic_fret": n.harmonic_fret, "harmonic_string": n.harmonic_string}
                        if n.harmonic_fret is not None else {}),
                     **({"tremolo_rate": n.tremolo_rate} if n.tremolo_rate else {}),
@@ -888,7 +965,13 @@ def transcribe():
 
     if notes is None:
         try:
-            _, midi_data, note_events = run_prediction(canonical_path, min_freq, max_freq)
+            _, midi_data, note_events = run_prediction(analysis_path, min_freq, max_freq)
+            if lead:
+                note_events = [(s + lead, e + lead, *rest) for s, e, *rest in note_events]
+                for inst in midi_data.instruments:
+                    for mn in inst.notes:
+                        mn.start += lead
+                        mn.end += lead
         except Exception as exc:  # noqa: BLE001
             job_dir.cleanup()
             # NoBackendError and friends stringify to "", which used to produce the
@@ -927,7 +1010,9 @@ def transcribe():
         }
 
     return jsonify({"job_id": job_id, "notes": notes, "duration": duration, "engine": engine,
-                    "dynamics": dynamics, "recording": recording_quality(canonical_path)})
+                    "dynamics": dynamics, "recording": recording_quality(canonical_path),
+                    "clip_seconds": round(clip_seconds, 3),
+                    "trimmed": {"start": round(kept[0], 3), "end": round(kept[1], 3)} if kept else None})
 
 
 @app.route("/api/download/<job_id>/midi", methods=["GET"])

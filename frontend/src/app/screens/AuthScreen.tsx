@@ -3,7 +3,10 @@ import { motion } from "motion/react";
 import { Music2, Mail, Lock, User as UserIcon, ArrowLeft } from "lucide-react";
 
 import { authErrorMessage, sendPasswordReset, signIn, signUp } from "../../auth";
+import { setNotationPreference, type NotationPreference } from "../../users";
 import { Btn, Field, Notice, Screen, Spinner } from "../components/Shell";
+import { hrefFor } from "../site";
+import { SiteFooter } from "./InfoPages";
 
 type Mode = "signin" | "signup" | "reset";
 
@@ -19,6 +22,7 @@ export default function AuthScreen() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [notation, setNotation] = useState<NotationPreference>("sheet");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -56,7 +60,10 @@ export default function AuthScreen() {
     setBusy(true);
     try {
       if (mode === "signup") {
-        await signUp(email, password, name);
+        const credential = await signUp(email, password, name);
+        // how they like to read music — used for editing MIDI and WAV takes;
+        // it can be changed any time on the Profile page
+        await setNotationPreference(credential.user.uid, notation).catch(() => {});
         // onAuthStateChanged in App.tsx takes over from here.
       } else if (mode === "signin") {
         await signIn(email, password);
@@ -166,12 +173,36 @@ export default function AuthScreen() {
               </div>
             )}
 
+            {mode === "signup" && (
+              <div role="radiogroup" aria-label="How do you read music?">
+                <span className="text-[#5e5a70] text-[10px] uppercase tracking-widest mb-2 block">How do you read music?</span>
+                <div className="grid grid-cols-2 gap-2">
+                  {([["sheet", "Standard notation", "Notes on a staff"], ["tab", "Guitar TAB", "Fret numbers on strings"]] as const).map(([v, title, sub]) => (
+                    <button key={v} type="button" role="radio" aria-checked={notation === v} onClick={() => setNotation(v)}
+                      className={`rounded-xl border px-3 py-2.5 text-left transition-colors ${notation === v
+                        ? "border-[#f0c040]/60 bg-[#f0c040]/10" : "border-white/8 bg-white/5 hover:border-white/15"}`}>
+                      <span className="block text-[13px] text-[#f0ece4]">{title}</span>
+                      <span className="block text-[11px] text-[#5e5a70]">{sub}</span>
+                    </button>
+                  ))}
+                </div>
+                <span className="text-[11px] text-[#5e5a70] mt-1.5 block">Used when you edit MIDI and WAV takes. You can change it later.</span>
+              </div>
+            )}
+
             {error && <Notice kind="error">{error}</Notice>}
             {notice && <Notice kind="success">{notice}</Notice>}
 
             <Btn type="submit" variant="primary" disabled={busy} className="w-full justify-center mt-1 py-3">
               {busy ? <><Spinner />Working…</> : copy.action}
             </Btn>
+            {mode === "signup" && (
+              <p className="text-[11px] text-[#5e5a70] text-center leading-relaxed">
+                By creating an account you agree to the{" "}
+                <a href={hrefFor("terms")} target="_blank" rel="noopener noreferrer" className="text-[#9490a0] underline hover:text-[#f0ece4]">Terms of Service</a> and{" "}
+                <a href={hrefFor("privacy")} target="_blank" rel="noopener noreferrer" className="text-[#9490a0] underline hover:text-[#f0ece4]">Privacy Policy</a>.
+              </p>
+            )}
           </form>
 
           {mode === "signin" && (
@@ -194,6 +225,7 @@ export default function AuthScreen() {
           </p>
         )}
       </div>
+      <SiteFooter newTab />
     </Screen>
   );
 }

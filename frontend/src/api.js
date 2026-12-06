@@ -35,10 +35,12 @@ async function toError(response) {
 /** POST the recorded audio and get back { job_id, notes, duration }.
     `filename` matters: the backend decodes by extension, so an uploaded .mp3
     must not arrive labelled .webm. */
-export async function transcribeRecording(audioBlob, instrument, filename = "recording.webm") {
+export async function transcribeRecording(audioBlob, instrument, filename = "recording.webm", options = {}) {
   const formData = new FormData();
   formData.append("file", audioBlob, filename);
   if (instrument) formData.append("instrument", instrument);
+  // skip the count-in; the server also trims leading/trailing silence
+  if (options.skipUntil > 0) formData.append("skip_until", String(Math.round(options.skipUntil * 1000) / 1000));
 
   let response;
   try {
@@ -46,8 +48,10 @@ export async function transcribeRecording(audioBlob, instrument, filename = "rec
       method: "POST",
       headers: await authHeaders(),
       body: formData,
+      signal: options.signal,
     });
-  } catch {
+  } catch (err) {
+    if (err && err.name === "AbortError") throw err;
     throw new Error(
       `Couldn't reach the transcription server at ${BACKEND_URL}. Make sure the backend is running.`
     );

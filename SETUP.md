@@ -32,6 +32,12 @@ Those rules say: a signed-in user can read and write only their own documents
 under `users/{their uid}`, and nothing else is reachable by anyone. Until you
 publish them, the dashboard will show *"Firestore denied the read."*
 
+The one exception is `feedback`: signed-in users can **add** a message from the
+Feedback & contact page, but nobody can read, edit or delete feedback from the
+app. You read it in the console under **Firestore Database → feedback**.
+**Whenever `firestore.rules` changes, paste and publish it again** — until you
+do, sending feedback fails with a message saying the rules aren't updated.
+
 ### 4. Copy your web config into `.env.local`
 
 Console → **Project settings** (gear icon) → **Your apps**. If there's no web app
@@ -54,7 +60,20 @@ Then fill in `frontend/.env.local` from that block:
 | `VITE_FIREBASE_MESSAGING_SENDER_ID`  | `messagingSenderId`    |
 | `VITE_FIREBASE_APP_ID`               | `appId`                |
 
+Optional — these fill in the Feedback & contact, Privacy and Terms pages:
+
+| `.env.local` key           | What it's for | Example |
+| -------------------------- | ------------- | ------- |
+| `VITE_CONTACT_EMAIL`       | Public address shown on Contact / Privacy / Terms. Use a dedicated address, not a personal one. | `tabify.help@gmail.com` |
+| `VITE_OPERATOR_NAME`       | Who runs Tabify, named in the Terms and Privacy Policy. Defaults to "the Tabify team". | `Jane Doe` |
+| `VITE_LEGAL_JURISDICTION`  | Whose laws govern the Terms. Leave empty to omit that section. | `the State of California, USA` |
+
+Without `VITE_CONTACT_EMAIL` the pages point people to the feedback form only.
+
 `.env.local` is gitignored, so your keys never get committed.
+
+> After pulling these changes run `npm install` in `frontend/` once — the app
+> now uses `web-audio-beat-detector` for tempo detection.
 
 > Vite only reads env files at startup — restart `npm run dev` after editing it.
 > If a key is missing the app shows a setup screen naming exactly which one,
@@ -149,8 +168,16 @@ backend runs open, so you don't need a service-account key to develop.
 `GET /api/health` reports which mode it's in.
 
 **Frontend service** — set `VITE_API_URL` to the backend's URL, plus the same six
-`VITE_FIREBASE_*` values from `.env.local`. Vite bakes these in at build time, so
-changing one needs a redeploy.
+`VITE_FIREBASE_*` values from `.env.local`, and the optional `VITE_CONTACT_EMAIL`,
+`VITE_OPERATOR_NAME` and `VITE_LEGAL_JURISDICTION`. Vite bakes these in at build
+time, so changing one needs a redeploy.
+
+**Legal pages.** The Privacy Policy and Terms (`frontend/src/app/screens/InfoPages.tsx`)
+describe what this code actually does, but they are a starting template, not
+legal advice — have them reviewed before a public launch, and update them (and
+`policyUpdated` in `frontend/src/app/site.ts`) if you add analytics, ads,
+payments or new data. They live at `/#/privacy`, `/#/terms` and `/#/feedback`
+(`/#/contact` works too), which you can link from app-store listings or emails.
 
 Also add your Render frontend domain under Firebase console → Authentication →
 Settings → **Authorized domains**, or sign-in will be rejected in production.

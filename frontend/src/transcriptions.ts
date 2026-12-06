@@ -1,3 +1,4 @@
+import { sanitizeHarmony, type HarmonySettings } from "./app/lib/harmony";
 import {
   collection,
   deleteDoc,
@@ -58,6 +59,25 @@ export interface TranscriptionInput {
   /** Detected tempo, so a reopened project shows the same bar lines. */
   bpm: number;
   hairpins?: StoredHairpin[];
+  /** Chord-symbol settings and the user's chord picks. */
+  harmony?: HarmonySettings;
+  /** The beat grid, so a reopened project has exactly the same bars: tempo
+      (quarter notes per minute), where beat 1 falls, the time signature, and
+      whether the player chose the tempo. */
+  grid?: StoredGrid;
+}
+
+export interface StoredGrid { bpm: number; offset: number; meter: string; fixed?: boolean }
+
+/** Check a stored grid before trusting it. */
+export function sanitizeGrid(raw: unknown): StoredGrid | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const g = raw as Record<string, unknown>;
+  const ok = typeof g.bpm === "number" && g.bpm >= 20 && g.bpm <= 400
+    && typeof g.offset === "number" && Number.isFinite(g.offset) && g.offset >= -60 && g.offset <= 600
+    && typeof g.meter === "string" && /^(2|3|4|6)\/(4|8)$/.test(g.meter);
+  if (!ok) return undefined;
+  return { bpm: g.bpm as number, offset: g.offset as number, meter: g.meter as string, ...(g.fixed === true ? { fixed: true } : {}) };
 }
 
 export interface TranscriptionRecord extends TranscriptionInput {
@@ -73,9 +93,9 @@ function transcriptionsRef(uid: string) {
   return collection(db, "users", uid, "transcriptions");
 }
 
-export async function saveTranscription(uid: string, input: TranscriptionInput) {
+function compactNotes(list: StoredNote[]) {
   // Firestore rejects undefined values, so optional keys are only written when set.
-  const notes = input.notes.slice(0, MAX_STORED_NOTES).map(n => {
+  return list.slice(0, MAX_STORED_NOTES).map(n => {
     const out: StoredNote = { s: Number(n.s.toFixed(3)), e: Number(n.e.toFixed(3)), m: Math.round(n.m) };
     if (typeof n.c === "number") out.c = Number(n.c.toFixed(2));
     if (typeof n.a === "number") out.a = Number(n.a.toFixed(2));
@@ -85,16 +105,40 @@ export async function saveTranscription(uid: string, input: TranscriptionInput) 
     if (typeof n.lf === "number") out.lf = n.lf;
     return out;
   });
+}
 
+const compactHairpins = (list: StoredHairpin[] | undefined) => (list ?? []).map(h => ({
+  k: h.k, s: Number(h.s.toFixed(3)), e: Number(h.e.toFixed(3)), ...(h.d ? { d: 1 as const } : {}),
+}));
+
+export async function saveTranscription(uid: string, input: TranscriptionInput) {
+  const { grid, harmony, ...rest } = input;
+  const cleanGrid = sanitizeGrid(grid);
   return addDoc(transcriptionsRef(uid), {
-    ...input,
-    notes,
-    hairpins: (input.hairpins ?? []).map(h => ({
-      k: h.k, s: Number(h.s.toFixed(3)), e: Number(h.e.toFixed(3)), ...(h.d ? { d: 1 as const } : {}),
-    })),
+    ...rest,
+    notes: compactNotes(input.notes),
+    hairpins: compactHairpins(input.hairpins),
+    ...(harmony ? { harmony: sanitizeHarmony(harmony) } : {}),
+    ...(cleanGrid ? { grid: cleanGrid } : {}),
     noteCount: input.notes.length,
     createdAtMs: Date.now(),
     createdAt: serverTimestamp(),
+  });
+}
+
+/** Save edits to a transcription that was already in the library. */
+export async function updateTranscription(uid: string, id: string,
+  changes: Pick<TranscriptionInput, "notes" | "bpm" | "hairpins" | "harmony" | "grid">) {
+  const cleanGrid = sanitizeGrid(changes.grid);
+  const cleanHarmony = changes.harmony ? sanitizeHarmony(changes.harmony) : undefined;
+  await updateDoc(doc(db, "users", uid, "transcriptions", id), {
+    notes: compactNotes(changes.notes),
+    noteCount: changes.notes.length,
+    bpm: changes.bpm,
+    hairpins: compactHairpins(changes.hairpins),
+    ...(cleanHarmony ? { harmony: cleanHarmony } : {}),
+    ...(cleanGrid ? { grid: cleanGrid } : {}),
+    updatedAtMs: Date.now(),
   });
 }
 
@@ -113,6 +157,8 @@ function toRecord(id: string, data: Record<string, unknown>): TranscriptionRecor
     createdAtMs: (data.createdAtMs as number) ?? 0,
     bpm: (data.bpm as number) ?? 120,
     hairpins: (data.hairpins as StoredHairpin[]) ?? [],
+    ...(sanitizeHarmony(data.harmony) ? { harmony: sanitizeHarmony(data.harmony) } : {}),
+    ...(sanitizeGrid(data.grid) ? { grid: sanitizeGrid(data.grid) } : {}),
   };
 }
 
